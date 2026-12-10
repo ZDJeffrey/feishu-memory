@@ -216,6 +216,33 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         self.assertIn('vertical-align="top"', written_xml)
         self.assertIn("<b>已更新</b>", written_xml)
 
+    def test_write_section_resolves_trailing_list_item_sibling_id(self):
+        cache = self.root / "cache"
+        m = mirror.Mirror({"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}, cache)
+        m.manifest["nodes"] = {"tok1": {"title": "协议", "path": "协议.md", "obj": "obj1", "type": "docx"}}
+        doc_xml = (
+            '<title id="t">协议</title>'
+            '<h1 id="h1">第一部分</h1><ol><li id="li1">条目一</li><li id="li2">条目二</li></ol>'
+            '<h1 id="h2">第二部分</h1><p id="p2">末尾</p>'
+        )
+        captured = []
+
+        def fake_cli(*args, cwd=None):
+            captured.append(args)
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 3, "content": doc_xml}}
+            return {"revision_id": 4, "warnings": []}
+
+        m.cli = fake_cli
+        m.pull = MagicMock()
+        sec_file = self.root / "sec.xml"
+        sec_file.write_text("<h1>第一部分</h1><p>更新后</p>", encoding="utf-8")
+        m.write_section("协议", sec_file, heading="第一部分")
+        update_call = next(c for c in captured if c[:2] == ("docs", "+update"))
+        self.assertIn("--start-block-id", update_call)
+        self.assertEqual(update_call[update_call.index("--start-block-id") + 1], "h1")
+        self.assertEqual(update_call[update_call.index("--end-block-id") + 1], "li2")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

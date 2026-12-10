@@ -294,6 +294,14 @@ def prepare_mermaid_files(xml_content, work_dir):
     return MERMAID_WB_RE.sub(repl, xml_content)
 
 
+def last_sibling_block_id(block):
+    if block.get("id"):
+        return block.get("id")
+    if block.tag in ("ol", "ul"):
+        for li in reversed(list(block)):
+            if li.get("id"):
+                return li.get("id")
+    return None
 def find_protected_resources(blocks):
     protected = []
     for block in blocks:
@@ -547,11 +555,11 @@ class Mirror:
             elif end == len(blocks):
                 range_args = ["--start-block-id", start_id, "--end-block-id", "-1"]
             else:
-                unided = [b.tag for b in target_blocks if not b.get("id")]
-                if unided:
+                end_id = last_sibling_block_id(target_blocks[-1])
+                if not end_id:
                     print_segments(target_blocks, False)
-                    sys.exit(f"中止：目标章节含无 ID 列表块 {unided} 且未到文末，请按上述分段 ID 调用 docs +update。")
-                range_args = ["--start-block-id", start_id, "--end-block-id", target_blocks[-1].get("id")]
+                    sys.exit("中止：目标章节末尾块缺少 block ID，请按上述分段 ID 调用 docs +update。")
+                range_args = ["--start-block-id", start_id, "--end-block-id", end_id]
 
         if not allow_resource_drop:
             protected = find_protected_resources(target_blocks)
