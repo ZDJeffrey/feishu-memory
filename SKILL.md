@@ -5,9 +5,9 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 # Feishu Memory
 
-飞书 Wiki 保存远程记忆与项目知识，本机配置只保存 CLI profile 与 Wiki 入口，认证凭据由 `lark-cli` 管理。主 Agent 直接调用 `mirror.py` 与 `lark-cli` 完成同步、按需检索与局部写回，不强制拆分专用飞书子 Agent；仅在多篇批量重构或复杂 DSL/SVG 画板制作时按需派发子 Agent。
+飞书 Wiki 保存远程记忆与项目知识，本机配置只保存 CLI profile 与 Wiki 入口，认证凭据由 `lark-cli` 管理。主 Agent 直接调用 `mirror.py` 与 `lark-cli` 完成同步、按需检索与原子富 XML 写回，100% 掌控正文措辞、表格结构与 Mermaid 逻辑；轻量级子 Agent 仅承接复杂 L2 DSL/SVG 画板多轮布局校验或纯机械节点搬运，不代写正文。
 
-仅当用户在当前会话显式引入本技能（点选、@ 引用、`$feishu-memory`、`/feishu-memory` 或明确要求）时启用，并持续至用户停用；子 Agent 仅继承父任务显式传递的启用状态。安装不修改 `AGENTS.md` 或 `CLAUDE.md`。
+仅当用户在当前会话显式引入本技能（点选、@ 引用、`$feishu-memory`、`/feishu-memory` 或明确要求）时启用，并持续至用户停用；子 Agent 仅继承父任务显式传递的启用状态。`install.py` 默认通过符号链接共享单份 Git 仓库并注册 Fail-Open 上下文压缩唤醒 Hook，不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。
 
 所有飞书草稿、下载资源和中间文件统一落在系统临时目录（如 `/tmp`），绝不写入项目目录；调用 `docs +script --command init-draft` 前显式将命令工作目录设为系统临时目录。
 
@@ -19,9 +19,10 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 ## 启动与按需读取
 
-1. **秒级同步**：运行 `python3 scripts/mirror.py sync`，仅同步目录树元数据、拉取有变化的核心规范页，并在缓存目录 `~/.cache/feishu-memory/<space_id>/TREE.md` 生成全库实时目录与缓存状态。
+1. **秒级同步与版本感知**：运行 `python3 scripts/mirror.py sync`，并行同步目录树元数据、拉取有变化的核心规范页、生成 `~/.cache/feishu-memory/<space_id>/TREE.md`，并在后台按 24 小时周期执行非阻塞 Git 快进更新与 `lark-cli` 被动版本提示（支持 `--check-update` 立即检查）。
 2. **最小上下文启动**：读取核心摘要（`知识与协作入口/核心协作准则 · 摘要.md`）与一级入口（`知识与协作入口.md`）；需要定位全库页面时查看 `TREE.md`。
 3. **子树懒加载**：确定目标项目或主题后，按需运行 `python3 scripts/mirror.py pull --scope <目录或页面>` 拉取目标子树（优先读该目录树根的二级索引页），再用 `rg` 与按行读取精准定位章节。
+4. **压缩后按需重装**：长会话触发上下文压缩并收到 `[feishu-memory 压缩恢复]` 提示时，结合压缩摘要中的后续任务重新读取《核心协作准则 · 摘要.md》及当前阶段仍需遵循的 1–3 篇飞书文档，已结束阶段的旧规范不再重读。
 
 | 任务或动作 | 按需读取范围 |
 | --- | --- |
@@ -39,9 +40,9 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 仅在完整任务结束或用户要求整理时写入飞书，探索过程留在本地。正文直接呈现当前有效事实与结论，不写入完整 32/64 位哈希、字节数或操作过程流水账，代码溯源使用 7 位短 commit 链接。
 
-1. **精准定位**：运行 `python3 scripts/mirror.py locate <页面> <标题或文本>` 或 `docs +fetch --scope section --detail with-ids` 取得最新 `revision_id` 与 block ID。
-2. **就地整合写回**：遵循 [读写操作](references/operations.md) 使用 `lark-cli docs +update` 局部写回。有索引表或状态表的页面必须直接增改表格行，禁止表外追加；日常更新允许直接重写、合并同主题章节并清理过期内容。流程图、依赖图、时序图与简明架构图默认优先使用 `<whiteboard type="mermaid">`。
-3. **回读与缓存刷新**：写入后回读核对内容、表格与图示，运行 `mirror.py pull --doc <页面>` 刷新单页本地缓存；同步更新所属目录的二级索引页（仅当目录树增减时更新一级索引页）。改坏时用 `+history-list` 与 `+history-revert` 回滚。
+1. **单步富 XML 写回（推荐）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动完成最新 `revision_id` 读取、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生画板/附件熔断保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`，完整保留原表 `<colgroup>` 列宽与单元格属性。
+2. **细粒度块操作**：需要插入锚点、行内替换或处理无 ID 列表分段时，按 [读写操作](references/operations.md) 使用 `mirror.py locate` 与 `lark-cli docs +update` 局部写回。有索引表或状态表的页面必须直接增改表格行，禁止表外追加；日常更新允许直接重写、合并同主题章节并清理过期内容。流程图、依赖图、时序图与简明架构图默认优先使用 `<whiteboard type="mermaid">`。
+3. **回读与索引联动**：写入后检查 `warnings` 并回读核对内容、表格与图示（使用原生 `docs +update` 时手动执行 `mirror.py pull --doc <页面>` 刷新单页缓存）；同步更新所属目录的二级索引页（仅当目录树增减时更新一级索引页）。改坏时用 `+history-list` 与 `+history-revert` 回滚。
 
 ## 写入范围与确认红线
 

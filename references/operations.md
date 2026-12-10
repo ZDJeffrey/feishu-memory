@@ -6,24 +6,26 @@
 
 飞书草稿、下载资源、预览和临时 `.mmd`/`.xml` 文件统一放在系统临时目录（如 `/tmp`）。使用 `docs +script --command init-draft` 前，显式将命令工作目录设为系统临时目录，使生成的 `draft_*_folder` 落在项目目录之外；`--content @./file` 仅接受当前工作目录下的相对路径。
 
-## 懒加载缓存（`mirror.py`）
+## 懒加载缓存与原子写回（`mirror.py`）
 
-`scripts/mirror.py` 维护 `~/.cache/feishu-memory/<space_id>` 下的轻量 Markdown 缓存与实时目录树 `TREE.md`。
+`scripts/mirror.py` 维护 `~/.cache/feishu-memory/<space_id>` 下的轻量 Markdown 缓存、实时目录树 `TREE.md` 与单步富 XML 写回封装，内置非阻塞文件锁与 `manifest.json` 增量合并以支持多 Agent 并发运行。
 
 | 命令 | 作用 |
 | --- | --- |
-| `mirror.py sync` | 启动默认命令：并行同步目录树元数据，仅拉取有变化的核心规范页，并刷新 `TREE.md` |
+| `mirror.py sync [--check-update]` | 启动默认命令：并行同步目录树元数据，仅拉取有变化的核心规范页，刷新 `TREE.md`，并按 24h TTL 执行非阻塞 Git 快进更新与 `lark-cli` 版本检查（`--check-update` 强制立即检查） |
 | `mirror.py status` | 对比远端变更，列出新增、修改、移动与删除页面，不拉取正文 |
 | `mirror.py pull --scope 目录` | 懒加载指定目录/子树下未缓存或有变更的页面（6 线程并发） |
 | `mirror.py pull --doc 页面` | 强制刷新指定页面（支持 token、URL、路径或标题，可重复） |
 | `mirror.py pull --summary` | 拉取全库所有未缓存或变更页面并输出简报 |
 | `mirror.py locate 页面 文字` | 定位标题对应章节可用于 `block_replace` 的 block 范围，标出无 ID 列表与原生画板 |
+| `mirror.py write-section --doc 页面 --heading 标题 --xml-file /tmp/sec.xml` | 单步原子替换目标章节（传 `--all` 整篇替换需用户确认）：直接接收富格式 DocxXML，自动将内联 `<whiteboard type="mermaid">` 抽离为临时 `.mmd` 文件免除转义报错，检测到原生画板/附件或文末前无 ID 列表时自动中止保护，并在成功后自动刷新单页缓存 |
+| `mirror.py upsert-table-row --doc 页面 [--heading 标题] --key 首列键 --cells-json '[...]'` | 按首列纯文本匹配更新已有表格行或追加新行，完整保留原表 `<colgroup>` 列宽与现有单元格样式属性，支持 `<a>`、`<b>`、`<code>` 等行内 XML 并自动刷新单页缓存 |
 
-本地缓存仅供只读检索（`rg` 与按行读取）。Markdown 导出不保留文字颜色、高亮块颜色与下划线，写回时必须基于远端 XML 操作。
+本地缓存仅供只读检索（`rg` 与按行读取）。Markdown 导出不保留文字颜色、高亮块颜色与下划线，写回时必须基于远端富格式 DocxXML 操作。
 
-## 远端读取与局部写回
+## 细粒度远端读取与局部写回
 
-修改前用 `mirror.py locate` 或 `docs +fetch --scope section --detail with-ids` 获取目标块最新 XML 与 `revision_id`；写入时务必传入 `--revision-id`。版本冲突时重新读取合并，每次结构变更后旧 block ID 失效。
+当需要锚点后插入、行内短文本替换或跨无 ID 列表分段替换时，用 `mirror.py locate` 或 `docs +fetch --scope section --detail with-ids` 获取目标块最新 XML 与 `revision_id`；写入时务必传入 `--revision-id`。版本冲突时重新读取合并，每次结构变更后旧 block ID 失效。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -50,8 +52,7 @@
 
 流程图、状态机、调用时序、模块依赖和简明架构图统一使用 `<whiteboard type="mermaid">`，原生使用主题色并自动适配浅/深色模式，`mirror.py` 导出时自动还原为 ` ```mermaid ` 源码。
 
-- **简单图内联写入**：在 XML 中写 `<whiteboard type="mermaid">...</whiteboard>`，注意转义 `<`、`>`、`&`（如 `-->` 写作 `--&gt;`）。
-- **多箭头或复杂图文件传入（推荐）**：将 Mermaid 源码写入临时工作目录的 `diagram.mmd`，XML 写 `<whiteboard type="mermaid" path="@./diagram.mmd"></whiteboard>`，彻底免除 XML 转义错误。
+- **简单图与多箭头图统一写法**：使用 `mirror.py write-section` 时，可直接在 XML 中写未转义或已转义的 `<whiteboard type="mermaid">...</whiteboard>`，脚本会自动抽离为临时 `.mmd` 文件并转为 `path="@./_mmd_N.mmd"` 提交；若直接调用原生 `docs +update`，则手动将 Mermaid 源码写入临时工作目录的 `diagram.mmd` 并在 XML 中写 `<whiteboard type="mermaid" path="@./diagram.mmd"></whiteboard>`。
 - **更新已有画板**：`whiteboard +update --whiteboard-token TOKEN --input_format mermaid --source @./diagram.mmd --overwrite`。
 - **注意**：将本地 Markdown 中的 ` ```mermaid ` 写回飞书时，必须转为 `<whiteboard type="mermaid">`，不要写成普通代码块 `<pre lang="mermaid">`。
 

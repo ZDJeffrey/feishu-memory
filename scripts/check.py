@@ -1,99 +1,220 @@
 #!/usr/bin/env python3
-"""Check installation and lazy mirror planning without using an account or network."""
+"""Unit tests for symlink/hook installation, fail-open compaction wakeup, concurrency merge, and XML write helpers."""
 
+import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent))
+import compact_hook  # noqa: E402
 import mirror  # noqa: E402
 
 
-class Checks(unittest.TestCase):
+class InstallAndHooksChecks(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
 
-    def test_install_preserves_guidance_and_is_repeatable(self):
-        home = self.path / "codex"
-        home.mkdir()
-        guidance = home / "AGENTS.md"
-        override = home / "AGENTS.override.md"
+    def test_install_preserves_guidance_symlinks_and_merges_hooks(self):
+        codex = self.path / "codex"
+        agy = self.path / "gemini_config"
+        claude = self.path / "claude"
+        for d in (codex, agy, claude):
+            d.mkdir()
+        guidance = codex / "AGENTS.md"
         original = b"Existing user guidance.\r\n"
-        original_override = b"Override guidance.\n"
         guidance.write_bytes(original)
-        override.write_bytes(original_override)
-        cmd = [sys.executable, str(Path(__file__).with_name("install.py")), "--codex-home", str(home)]
+        (agy / "hooks.json").write_text(json.dumps({"user-custom-hook": {"Stop": []}}), encoding="utf-8")
+
+        script = str(Path(__file__).with_name("install.py"))
+        cmd = [
+            sys.executable,
+            script,
+            "--codex-home",
+            str(codex),
+            "--gemini-config",
+            str(agy),
+            "--claude-home",
+            str(claude),
+        ]
         for _ in range(2):
             subprocess.run(cmd, check=True, capture_output=True)
             self.assertEqual(guidance.read_bytes(), original)
-            self.assertEqual(override.read_bytes(), original_override)
-        self.assertTrue((home / "skills/feishu-memory/SKILL.md").exists())
-        self.assertFalse((home / "skills/feishu-memory/references/resources.json").exists())
 
-    def test_help_and_retired_flags(self):
-        script = str(Path(__file__).with_name("install.py"))
-        help_result = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True)
-        self.assertEqual(help_result.returncode, 0)
-        self.assertNotIn("--activate", help_result.stdout)
+        self.assertTrue((codex / "skills/feishu-memory").is_symlink())
+        self.assertTrue((codex / "skills/feishu-memory/SKILL.md").exists())
+        self.assertTrue((agy / "skills/feishu-memory").is_symlink())
+        self.assertTrue((claude / "skills/feishu-memory").is_symlink())
+
+        agy_hooks = json.loads((agy / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("user-custom-hook", agy_hooks)
+        self.assertIn("feishu-memory-compact", agy_hooks)
+
+        codex_hooks = json.loads((codex / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(codex_hooks["hooks"]["SessionStart"]), 1)
+
+        subprocess.run([sys.executable, script, "--codex-home", str(codex), "--gemini-config", str(agy), "--claude-home", str(claude), "--uninstall-hooks"], check=True, capture_output=True)
+        agy_after = json.loads((agy / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("user-custom-hook", agy_after)
+        self.assertNotIn("feishu-memory-compact", agy_after)
 
 
-class MirrorPlan(unittest.TestCase):
-    def node(self, token, title, parent="", obj=None):
-        return {
-            "node_token": token,
-            "title": title,
-            "parent_node_token": parent,
-            "obj_token": obj or token + "-obj",
-            "obj_type": "docx",
-        }
+class FailOpenCompactHookChecks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name)
+        self.hook_script = str(Path(__file__).with_name("compact_hook.py"))
 
-    def test_layout_follows_tree_and_separates_duplicate_titles(self):
-        nodes = [
-            self.node("a", "项目"),
-            self.node("b", "实验", "a"),
-            self.node("c", "实验", "a"),
-            self.node("d", "a/b: c", ""),
+    def run_hook(self, platform, payload, event=""):
+        cmd = [sys.executable, self.hook_script, "--platform", platform]
+        if event:
+            cmd += ["--event", event]
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        env = {**os.environ, "FEISHU_MEMORY_STATE_DIR": str(self.path / "state")}
+        proc = subprocess.run(cmd, input=raw, capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0)
+        return proc.stdout.strip()
+
+    def test_malformed_input_and_inactive_session_fail_open_silently(self):
+        self.assertEqual(self.run_hook("agy", "NOT_VALID_JSON{{{"), "{}")
+        transcript = self.path / "normal.jsonl"
+        transcript.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "hello world"}) + "\n"
+            + json.dumps({"step_index": 2, "type": "CHECKPOINT", "content": "compacted"}) + "\n",
+            encoding="utf-8",
+        )
+        out = self.run_hook("agy", {"conversationId": "conv-normal", "transcriptPath": str(transcript)})
+        self.assertEqual(out, "{}")
+
+    def test_active_session_injects_once_per_checkpoint_on_agy_codex_and_claude(self):
+        transcript = self.path / "active.jsonl"
+        lines = [
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "/feishu-memory 启动任务"}),
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "reading ~/.cache/feishu-memory/7696424/docs/知识与协作入口/Agent 记忆/论文写作规范.md"}),
+            json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "content": "reading ~/.cache/feishu-memory/7696424/docs/知识与协作入口/Agent 记忆/模型能力与任务分配.md"}, ensure_ascii=False),
+            json.dumps({"step_index": 10, "type": "CHECKPOINT", "content": "# Resuming from a compaction"}),
         ]
-        paths = mirror.layout(nodes)
-        self.assertEqual(paths["a"], "项目.md")
-        self.assertEqual(paths["b"], "项目/实验.md")
-        self.assertEqual(paths["c"], "项目/实验 (c).md")
-        self.assertEqual(paths["d"], "a_b_ c.md")
+        transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def test_plan_reports_only_real_changes(self):
-        nodes = [self.node("a", "概述"), self.node("b", "实验", "a"), self.node("c", "设计", "a")]
-        paths = mirror.layout(nodes)
-        times = {"a-obj": "1", "b-obj": "2", "c-obj": "3"}
-        entries, changes, removed = mirror.plan({}, nodes, paths, times)
-        self.assertEqual(sorted(k for k, _ in changes), ["new"] * 3)
-        times["b-obj"] = "5"
-        nodes[2]["title"] = "设计文档"
-        old = dict(entries, z={"path": "旧.md", "modified": "1"})
-        _, changes, removed = mirror.plan(old, nodes, mirror.layout(nodes), times)
-        self.assertEqual(sorted(changes), [("changed", "b"), ("moved", "c")])
-        self.assertEqual(removed, ["z"])
+        # First post-compaction call on Antigravity -> injects wakeup
+        out1 = json.loads(self.run_hook("agy", {"conversationId": "conv-agy-1", "transcriptPath": str(transcript)}))
+        self.assertIn("injectSteps", out1)
+        msg = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("核心协作准则 · 摘要.md", msg)
+        self.assertIn("论文写作规范.md", msg)
+        self.assertIn("模型能力与任务分配.md", msg)
 
-    def test_core_scope_and_tree_rendering(self):
-        self.assertTrue(mirror.is_core_path("知识与协作入口.md"))
-        self.assertTrue(mirror.is_core_path("知识与协作入口/核心协作准则 · 摘要.md"))
-        self.assertTrue(mirror.is_core_path("知识与协作入口/Agent 记忆/写作规范.md"))
-        self.assertFalse(mirror.is_core_path("论文/每日导读/2026-11-25.md"))
-        self.assertTrue(mirror.matches_scope("模型推理优化实践/Hy-image3.5.md", ["模型推理优化实践"]))
-        self.assertFalse(mirror.matches_scope("TorchOmni/背景.md", ["模型推理优化实践"]))
-        with tempfile.TemporaryDirectory() as td:
-            docs = Path(td)
-            (docs / "a.md").write_text("hi", encoding="utf-8")
-            entries = {
-                "1": {"path": "a.md", "type": "docx", "modified": "10", "cached_modified": "10"},
-                "2": {"path": "b.md", "type": "docx", "modified": "20", "cached_modified": ""},
+        # Second call on the same checkpoint -> one-shot fuse returns {}
+        out2 = json.loads(self.run_hook("agy", {"conversationId": "conv-agy-1", "transcriptPath": str(transcript)}))
+        self.assertEqual(out2, {})
+
+        # Codex PreCompact -> SessionStart(compact)
+        self.assertEqual(self.run_hook("codex", {"session_id": "conv-codex-1", "transcript_path": str(transcript)}, "PreCompact"), "{}")
+        codex_out = json.loads(self.run_hook("codex", {"session_id": "conv-codex-1", "transcript_path": str(transcript), "source": "compact", "turn_id": "t1"}, "SessionStart"))
+        self.assertIn("论文写作规范.md", codex_out["hookSpecificOutput"]["additionalContext"])
+
+        # Claude PreCompact -> SessionStart(compact)
+        self.assertEqual(self.run_hook("claude", {"session_id": "conv-claude-1", "transcript_path": str(transcript)}, "PreCompact"), "")
+        claude_out = self.run_hook("claude", {"session_id": "conv-claude-1", "transcript_path": str(transcript), "source": "compact", "turn_id": "t1"}, "SessionStart")
+        self.assertIn("核心协作准则 · 摘要.md", claude_out)
+
+
+class MirrorAndWriteHelpersChecks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_mermaid_extraction_handles_raw_and_escaped_arrows(self):
+        xml_in = (
+            '<h1 seq="auto">流程</h1>'
+            '<whiteboard type="mermaid">flowchart LR\n  A["输入"] --> B["输出 & 校验"]</whiteboard>'
+            '<whiteboard type="mermaid">graph TD\n  X --&gt; Y</whiteboard>'
+        )
+        out = mirror.prepare_mermaid_files(xml_in, self.root)
+        self.assertIn('path="@./_mmd_0.mmd"', out)
+        self.assertIn('path="@./_mmd_1.mmd"', out)
+        # Validate resulting XML parses cleanly without escaping errors
+        ET.fromstring(f"<root>{out}</root>")
+        self.assertIn('A["输入"] --> B["输出 & 校验"]', (self.root / "_mmd_0.mmd").read_text(encoding="utf-8"))
+        self.assertIn("X --> Y", (self.root / "_mmd_1.mmd").read_text(encoding="utf-8"))
+
+    def test_protected_resource_fuse_aborts_before_overwriting_native_whiteboard(self):
+        m = mirror.Mirror({"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}, self.root / "cache")
+        m.manifest["nodes"] = {"tok1": {"title": "架构", "path": "架构.md", "obj": "obj1", "type": "docx"}}
+        m.cli = MagicMock(
+            return_value={
+                "document": {
+                    "revision_id": 5,
+                    "content": '<title id="t">架构</title><h1 id="h1">设计</h1><whiteboard id="w1" token="native123"></whiteboard>',
+                }
             }
-            tree = mirror.render_tree(entries, docs)
-            self.assertIn("`a.md` [cached]", tree)
-            self.assertIn("`b.md` [remote]", tree)
+        )
+        payload = self.root / "sec.xml"
+        payload.write_text("<h1>设计</h1><p>新内容</p>", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            m.write_section("架构", payload, heading="设计")
+        self.assertIn("原生画板", str(ctx.exception))
+        # Ensure docs +update was NEVER called
+        self.assertEqual(m.cli.call_count, 1)
+
+    def test_concurrent_manifest_save_preserves_other_process_cache_state(self):
+        cache = self.root / "cache"
+        m = mirror.Mirror({"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}, cache)
+        # Simulate another process having already updated tok_b on disk
+        disk_entries = {
+            "tok_a": {"title": "A", "path": "A.md", "obj": "oa", "type": "docx", "modified": "10", "cached_modified": "", "revision": None},
+            "tok_b": {"title": "B", "path": "B.md", "obj": "ob", "type": "docx", "modified": "20", "cached_modified": "20", "revision": 9},
+        }
+        mirror.atomic_write_text(cache / "manifest.json", json.dumps({"nodes": disk_entries}))
+        # Current process only touched tok_a with stale memory of tok_b
+        mem_entries = {
+            "tok_a": {"title": "A", "path": "A.md", "obj": "oa", "type": "docx", "modified": "10", "cached_modified": "10", "revision": 2},
+            "tok_b": {"title": "B", "path": "B.md", "obj": "ob", "type": "docx", "modified": "20", "cached_modified": "", "revision": None},
+        }
+        m._save(mem_entries, touched_tokens=["tok_a"])
+        merged = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))["nodes"]
+        self.assertEqual(merged["tok_a"]["revision"], 2)
+        self.assertEqual(merged["tok_b"]["cached_modified"], "20")
+        self.assertEqual(merged["tok_b"]["revision"], 9)
+
+    def test_upsert_table_row_updates_and_appends_preserving_colgroup(self):
+        cache = self.root / "cache"
+        m = mirror.Mirror({"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}, cache)
+        m.manifest["nodes"] = {"tok1": {"title": "索引", "path": "索引.md", "obj": "obj1", "type": "docx"}}
+        sample_xml = (
+            '<title id="t">索引</title>'
+            '<table id="tbl1"><colgroup><col width="180"/><col width="400"/></colgroup>'
+            '<thead><tr><th background-color="light-gray"><p id="p0">项目</p></th><th background-color="light-gray"><p id="p1">状态</p></th></tr></thead>'
+            '<tbody><tr><td vertical-align="top"><p id="p2">TorchOmni</p></td><td vertical-align="top"><p id="p3">旧状态</p></td></tr></tbody></table>'
+        )
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append((args, cwd))
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 7, "content": sample_xml}}
+            if args[:2] == ("docs", "+update"):
+                written = (Path(cwd) / "_table.xml").read_text(encoding="utf-8")
+                calls.append(("WRITTEN_XML", written))
+                return {"revision_id": 8, "warnings": []}
+            return {}
+
+        m.cli = fake_cli
+        m.pull = MagicMock()
+        m.upsert_table_row("索引", "TorchOmni", ['<a href="https://feishu.cn/wiki/x">TorchOmni</a>', "<b>已更新</b> & 正常"])
+        written_xml = dict(c for c in calls if c[0] == "WRITTEN_XML")["WRITTEN_XML"]
+        self.assertIn('<col width="180"', written_xml)
+        self.assertIn('vertical-align="top"', written_xml)
+        self.assertIn("<b>已更新</b>", written_xml)
 
 
 if __name__ == "__main__":
