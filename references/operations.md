@@ -21,6 +21,8 @@
 | `mirror.py write-section --doc 页面 --heading 标题 --xml-file /tmp/sec.xml` | 单步原子替换目标章节（传 `--all` 整篇替换需用户确认）：直接接收富格式 DocxXML，自动解析章节首尾顶层 block ID（含列表末尾 `<li>` ID），将内联 `<whiteboard type="mermaid">` 抽离为临时 `.mmd` 文件免除转义报错，检测到原生画板/附件时自动中止保护，并在成功后自动刷新单页缓存 |
 | `mirror.py upsert-table-row --doc 页面 [--heading 标题] --key 首列键 --cells-json '[...]'` | 按首列纯文本匹配更新已有表格行或追加新行，完整保留原表 `<colgroup>` 列宽与现有单元格样式属性，支持 `<a>`、`<b>`、`<code>` 等行内 XML 并自动刷新单页缓存 |
 
+`write-section` 与 `upsert-table-row` 默认校验本地已缓存的基准 `revision_id`（远端偏离时中止并提示先 `pull --doc`），支持传 `--revision-id REV` 指定预期远端基准，或传 `--force-latest` 直接基于远端最新版本写入。
+
 本地缓存仅供只读检索（`rg` 与按行读取）。Markdown 导出不保留文字颜色、高亮块颜色与下划线，写回时必须基于远端富格式 DocxXML 操作。
 
 ## 细粒度远端读取与局部写回

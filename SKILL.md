@@ -40,7 +40,7 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 仅在完整任务结束或用户要求整理时写入飞书，探索过程留在本地。正文直接呈现当前有效事实与结论，不写入完整 32/64 位哈希、字节数或操作过程流水账，代码溯源使用 7 位短 commit 链接。
 
-1. **单步富 XML 写回（推荐）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动完成最新 `revision_id` 读取、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生画板/附件熔断保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`，完整保留原表 `<colgroup>` 列宽与单元格属性。
+1. **单步富 XML 写回（推荐）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动完成基准 `revision_id` 校验、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生画板/附件熔断保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`，完整保留原表 `<colgroup>` 列宽与单元格属性。两命令默认比对本地缓存基准版本，支持 `--revision-id REV` 指定预期远端基准或 `--force-latest` 直接基于远端最新版本写入。
 2. **细粒度块操作**：需要插入锚点、行内替换或处理无 ID 列表分段时，按 [读写操作](references/operations.md) 使用 `mirror.py locate` 与 `lark-cli docs +update` 局部写回。有索引表或状态表的页面必须直接增改表格行，禁止表外追加；日常更新允许直接重写、合并同主题章节并清理过期内容。流程图、依赖图、时序图与简明架构图默认优先使用 `<whiteboard type="mermaid">`。
 3. **回读与索引联动**：写入后检查 `warnings` 并回读核对内容、表格与图示（使用原生 `docs +update` 时手动执行 `mirror.py pull --doc <页面>` 刷新单页缓存）；同步更新所属目录的二级索引页（仅当目录树增减时更新一级索引页）。改坏时用 `+history-list` 与 `+history-revert` 回滚。
 

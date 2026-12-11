@@ -128,43 +128,60 @@ def main():
 
     source = Path(__file__).resolve().parents[1]
     script_path = source / "scripts/compact_hook.py"
-    explicit_isolated = args.codex_home is not None and args.gemini_config is None and args.claude_home is None
 
     codex_home = (args.codex_home or Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))).expanduser()
     gemini_config = (args.gemini_config or Path.home() / ".gemini/config").expanduser()
     claude_home = (args.claude_home or Path.home() / ".claude").expanduser()
 
+    if args.codex_home or args.gemini_config or args.claude_home:
+        install_codex = args.codex_home is not None
+        install_agy = args.gemini_config is not None
+        install_claude = args.claude_home is not None
+    else:
+        install_agy = gemini_config.exists()
+        install_claude = claude_home.exists()
+        install_codex = codex_home.exists() or (not args.uninstall_hooks and not (install_agy or install_claude))
+
     if args.uninstall_hooks:
-        for ok, label in (
-            (update_agy_hooks(gemini_config / "hooks.json", script_path, remove=True), "Antigravity"),
-            (update_codex_or_claude_hooks(codex_home / "hooks.json", script_path, "codex", remove=True), "Codex"),
-            (update_codex_or_claude_hooks(claude_home / "settings.json", script_path, "claude", remove=True), "Claude"),
+        for enabled, fn, label in (
+            (
+                install_agy,
+                lambda: update_agy_hooks(gemini_config / "hooks.json", script_path, remove=True),
+                "Antigravity",
+            ),
+            (
+                install_codex,
+                lambda: update_codex_or_claude_hooks(codex_home / "hooks.json", script_path, "codex", remove=True),
+                "Codex",
+            ),
+            (
+                install_claude,
+                lambda: update_codex_or_claude_hooks(claude_home / "settings.json", script_path, "claude", remove=True),
+                "Claude",
+            ),
         ):
-            if ok:
+            if enabled and fn():
                 print(f"Removed hook: {label}")
         return
 
-    installed = [install_skill_dir(source, codex_home / "skills/feishu-memory", use_copy=args.copy)]
-    if not explicit_isolated:
-        if gemini_config.exists():
-            installed.append(install_skill_dir(source, resolve_agy_skill_target(gemini_config), use_copy=args.copy))
-        if claude_home.exists():
-            installed.append(install_skill_dir(source, claude_home / "skills/feishu-memory", use_copy=args.copy))
-    else:
-        if args.gemini_config:
-            installed.append(install_skill_dir(source, resolve_agy_skill_target(gemini_config), use_copy=args.copy))
-        if args.claude_home:
-            installed.append(install_skill_dir(source, claude_home / "skills/feishu-memory", use_copy=args.copy))
+    installed = []
+    if install_codex:
+        installed.append(install_skill_dir(source, codex_home / "skills/feishu-memory", use_copy=args.copy))
+    if install_agy:
+        installed.append(install_skill_dir(source, resolve_agy_skill_target(gemini_config), use_copy=args.copy))
+    if install_claude:
+        installed.append(install_skill_dir(source, claude_home / "skills/feishu-memory", use_copy=args.copy))
 
     for p in installed:
         mode = "symlink" if p.is_symlink() else "copy"
         print(f"Installed ({mode}): {p}")
 
     if not args.no_hooks:
-        update_codex_or_claude_hooks(codex_home / "hooks.json", script_path, "codex")
-        if not explicit_isolated or args.gemini_config:
+        if install_codex:
+            update_codex_or_claude_hooks(codex_home / "hooks.json", script_path, "codex")
+        if install_agy:
             update_agy_hooks(gemini_config / "hooks.json", script_path)
-        if (not explicit_isolated and claude_home.exists()) or args.claude_home:
+        if install_claude:
             update_codex_or_claude_hooks(claude_home / "settings.json", script_path, "claude")
 
 

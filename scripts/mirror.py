@@ -40,30 +40,27 @@ def parse_ver(text):
 
 
 @contextmanager
-def nonblocking_lock(lock_path, max_wait=0.5):
+def nonblocking_lock(lock_path, max_wait=5.0):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+", encoding="utf-8")
-    locked = False
-    if fcntl is not None:
-        deadline = time.monotonic() + max_wait
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        locked = fcntl is None
+        if fcntl is not None:
+            deadline = time.monotonic() + max_wait
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
                     break
-                time.sleep(0.05)
-    try:
-        yield locked
-    finally:
-        if locked and fcntl is not None:
-            try:
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+        try:
+            yield locked
+        finally:
+            if locked and fcntl is not None:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        fh.close()
 
 
 def atomic_write_text(path, content):
@@ -138,19 +135,25 @@ def check_updates_fail_open(cache_root, cli_notice, force=False, repo_root=REPO_
                         timeout=2,
                     ).stdout.strip()
                     if old_head and new_head and old_head != new_head:
-                        messages.append(f"[版本同步] feishu-memory 已自动更新 ({old_head} -> {new_head})；若 SKILL.md 变更请重读。")
+                        messages.append(
+                            f"[版本同步] feishu-memory 已自动更新 ({old_head} -> {new_head})；若 SKILL.md 变更请重读。"
+                        )
 
         if isinstance(cli_notice, dict):
             cur = parse_ver(cli_notice.get("current"))
             lat = parse_ver(cli_notice.get("latest"))
             if cur and cur < MIN_LARK_CLI:
                 min_s = ".".join(str(x) for x in MIN_LARK_CLI)
-                messages.append(f"[版本提示] lark-cli 当前 {cli_notice.get('current')} 低于推荐最低版本 {min_s}，建议执行 lark-cli update。")
+                messages.append(
+                    f"[版本提示] lark-cli 当前 {cli_notice.get('current')} 低于推荐最低版本 {min_s}，"
+                    "建议执行 lark-cli update。"
+                )
             elif cur and lat and lat > cur and (force or now - state.get("last_cli_notice", 0) >= CLI_NOTICE_TTL):
                 state["last_cli_notice"] = now
                 dirty_state = True
                 messages.append(
-                    f"[版本提示] lark-cli 有可用新版 {cli_notice.get('current')} -> {cli_notice.get('latest')}（按需执行 lark-cli update）。"
+                    f"[版本提示] lark-cli 有可用新版 {cli_notice.get('current')} -> {cli_notice.get('latest')}"
+                    "（按需执行 lark-cli update）。"
                 )
 
         if dirty_state:
@@ -261,7 +264,12 @@ def matches_scope(path, scopes):
 
 
 def render_tree(entries, docs_dir):
-    lines = ["# Wiki 实时目录与缓存状态", "", "状态：`cached` 已是最新缓存，`stale` 远端有更新，`remote` 未下载（按需 `pull --scope` 拉取）。", ""]
+    lines = [
+        "# Wiki 实时目录与缓存状态",
+        "",
+        "状态：`cached` 已是最新缓存，`stale` 远端有更新，`remote` 未下载（按需 `pull --scope` 拉取）。",
+        "",
+    ]
     for _, entry in sorted(entries.items(), key=lambda kv: kv[1]["path"]):
         path = entry["path"]
         file_path = docs_dir / path
@@ -302,6 +310,8 @@ def last_sibling_block_id(block):
             if li.get("id"):
                 return li.get("id")
     return None
+
+
 def find_protected_resources(blocks):
     protected = []
     for block in blocks:
@@ -339,11 +349,25 @@ class Mirror:
             root or os.environ.get("FEISHU_MEMORY_MIRROR") or Path.home() / ".cache/feishu-memory" / self.space
         )
         self.manifest_path = self.root / "manifest.json"
-        self.manifest = (
-            json.loads(self.manifest_path.read_text(encoding="utf-8")) if self.manifest_path.exists() else {"nodes": {}}
-        )
+        self.manifest = self._load_disk_manifest()
+        self.manifest_gen = self.manifest.get("gen", 0)
+
+    def _load_disk_manifest(self):
+        if not self.manifest_path.exists():
+            return {"nodes": {}, "gen": 0}
+        try:
+            data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {"nodes": {}, "gen": 0}
+        except (OSError, json.JSONDecodeError):
+            return {"nodes": {}, "gen": 0}
+
+    def _load_disk_nodes(self):
+        return self._load_disk_manifest().get("nodes", {})
 
     def scan(self):
+        if self.manifest_path.exists():
+            self.manifest = self._load_disk_manifest()
+            self.manifest_gen = self.manifest.get("gen", 0)
         nodes = walk(self.cli, self.space)
         return plan(self.manifest["nodes"], nodes, layout(nodes), modified_times(self.cli, nodes))
 
@@ -359,57 +383,121 @@ class Mirror:
         if not changes and not removed:
             print(f"up to date ({len(entries)} pages)")
 
-    def _apply_structural(self, entries, removed):
-        old_nodes = self.manifest["nodes"]
+    def _apply_structural(self, entries, old_nodes):
         docs_dir = self.root / "docs"
-        removed_paths = []
-        for token in removed:
-            path = old_nodes[token]["path"]
+        removed_paths = [entry["path"] for token, entry in old_nodes.items() if token not in entries]
+        moves = {
+            before["path"]: entries[token]["path"]
+            for token, before in old_nodes.items()
+            if token in entries and before["path"] != entries[token]["path"]
+        }
+        # Read all sources first because a move can reuse another node's old path.
+        moved = {
+            new_path: (docs_dir / old_path).read_text(encoding="utf-8")
+            for old_path, new_path in moves.items()
+            if (docs_dir / old_path).exists()
+        }
+        for path in (*removed_paths, *moves):
             self.remove(path)
-            removed_paths.append(path)
-        for token, entry in entries.items():
-            before = old_nodes.get(token)
-            if before and before["path"] != entry["path"]:
-                old_file = docs_dir / before["path"]
-                if old_file.exists():
-                    new_file = docs_dir / entry["path"]
-                    new_file.parent.mkdir(parents=True, exist_ok=True)
-                    old_file.replace(new_file)
-                    self._prune_empty(old_file.parent)
+        for path, body in moved.items():
+            atomic_write_text(docs_dir / path, body)
         return removed_paths
 
-    def _save(self, entries, touched_tokens=()):
-        touched = set(touched_tokens)
-        with nonblocking_lock(self.root / ".manifest.lock"):
-            if self.manifest_path.exists():
-                try:
-                    disk_nodes = json.loads(self.manifest_path.read_text(encoding="utf-8")).get("nodes", {})
-                    for tok, entry in entries.items():
-                        if tok not in touched and tok in disk_nodes:
-                            d_ent = disk_nodes[tok]
-                            if d_ent.get("cached_modified") == entry.get("modified") and d_ent.get("cached_modified"):
-                                entry["cached_modified"] = d_ent["cached_modified"]
-                                entry["revision"] = d_ent.get("revision", entry.get("revision"))
-                except (OSError, json.JSONDecodeError):
-                    pass
+    def _write_bodies(self, entries, fetched, disk_nodes):
+        docs_dir = self.root / "docs"
+        report = []
+        for token, (rev, body) in fetched.items():
+            d_ent = disk_nodes.get(token)
+            disk_rev = d_ent.get("revision") if d_ent else None
+            if isinstance(disk_rev, int) and (not isinstance(rev, int) or disk_rev > rev):
+                entries[token] = dict(d_ent)
+                continue
+            entry = entries[token]
+            target = docs_dir / entry["path"]
+            existed = target.exists()
+            old_text = strip_header(target.read_text(encoding="utf-8")) if existed else ""
+            entry["revision"] = rev
+            entry["cached_modified"] = entry["modified"]
+            atomic_write_text(target, header(entry, token, self.base) + body)
+            report.append(("changed" if existed else "new", entry["path"], old_text, body))
+        return report
+
+    def _commit(self, entries, fetched=None, touched_tokens=()):
+        fetched = fetched or {}
+        touched = set(touched_tokens) | set(fetched)
+        with nonblocking_lock(self.root / ".manifest.lock") as locked:
+            if not locked:
+                print(f"警告：未取得缓存锁，跳过更新 {self.root}", file=sys.stderr)
+                return None
+            disk_manifest = self._load_disk_manifest()
+            disk_nodes = disk_manifest.get("nodes", {})
+            disk_gen = disk_manifest.get("gen", 0)
+            if disk_gen and disk_gen != self.manifest_gen:
+                merged = {k: dict(v) for k, v in disk_nodes.items()}
+                valid_fetched = {}
+                for tok in touched:
+                    if tok not in merged or tok not in entries:
+                        continue
+                    d_ent, entry = merged[tok], entries[tok]
+                    disk_rev = d_ent.get("revision")
+                    entry_rev = fetched[tok][0] if tok in fetched else entry.get("revision")
+                    if isinstance(entry_rev, int) and (not isinstance(disk_rev, int) or entry_rev > disk_rev):
+                        if entry.get("modified"):
+                            d_ent["modified"] = entry["modified"]
+                        if tok in fetched:
+                            valid_fetched[tok] = fetched[tok]
+                        else:
+                            d_ent["revision"] = entry_rev
+                            d_ent["cached_modified"] = entry.get("cached_modified") or d_ent.get("modified", "")
+                removed_paths = []
+                report = self._write_bodies(merged, valid_fetched, disk_nodes)
+                entries = merged
+            else:
+                old_nodes = disk_nodes or self.manifest["nodes"]
+                for tok, entry in list(entries.items()):
+                    d_ent = disk_nodes.get(tok)
+                    if not d_ent:
+                        continue
+                    disk_rev = d_ent.get("revision")
+                    entry_rev = fetched[tok][0] if tok in fetched else entry.get("revision")
+                    if isinstance(disk_rev, int) and (
+                        (isinstance(entry_rev, int) and disk_rev > entry_rev)
+                        or (tok in touched and not isinstance(entry_rev, int))
+                    ):
+                        entries[tok] = dict(d_ent)
+                    elif tok not in touched and (
+                        d_ent.get("cached_modified") == entry.get("modified")
+                        or (isinstance(disk_rev, int) and (not isinstance(entry_rev, int) or disk_rev >= entry_rev))
+                    ):
+                        entry["cached_modified"] = d_ent.get("cached_modified", "")
+                        entry["revision"] = disk_rev
+                removed_paths = self._apply_structural(entries, old_nodes)
+                report = self._write_bodies(entries, fetched, disk_nodes)
+            self.manifest_gen = max(self.manifest_gen, disk_gen) + 1
+            self.manifest["gen"] = self.manifest_gen
             self.manifest["nodes"] = entries
             self.manifest["synced_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             atomic_write_text(self.manifest_path, json.dumps(self.manifest, ensure_ascii=False, indent=1))
             atomic_write_text(self.root / "TREE.md", render_tree(entries, self.root / "docs"))
+            return report, removed_paths
+
+    def _save(self, entries, touched_tokens=()):
+        return self._commit(entries, touched_tokens=touched_tokens)
+
+    def _needs_fetch(self, token, entry):
+        docs_dir = self.root / "docs"
+        before = self.manifest["nodes"].get(token, entry)
+        cached = (docs_dir / entry["path"]).exists() or (docs_dir / before["path"]).exists()
+        return entry["type"] == "docx" and (not cached or entry.get("cached_modified") != entry["modified"])
 
     def sync(self, check_update=False):
-        entries, _, removed = self.scan()
-        removed_paths = self._apply_structural(entries, removed)
+        entries, _, _ = self.scan()
         docs_dir = self.root / "docs"
-        to_fetch = [
-            t
-            for t, e in entries.items()
-            if e["type"] == "docx"
-            and is_core_path(e["path"])
-            and (not (docs_dir / e["path"]).exists() or e.get("cached_modified") != e["modified"])
-        ]
-        self._fetch_and_write(entries, to_fetch)
-        self._save(entries, touched_tokens=to_fetch)
+        to_fetch = [t for t, e in entries.items() if is_core_path(e["path"]) and self._needs_fetch(t, e)]
+        saved = self._commit(entries, fetched=self._fetch_bodies(entries, to_fetch))
+        if saved is None:
+            return
+        report, removed_paths = saved
         for msg in check_updates_fail_open(self.root, self.cli.update_notice, force=check_update):
             print(msg)
         stale = sum(
@@ -418,60 +506,54 @@ class Mirror:
             if e["type"] == "docx" and (docs_dir / e["path"]).exists() and e.get("cached_modified") != e["modified"]
         )
         print(
-            f"目录已同步（共 {len(entries)} 页，核心更新 {len(to_fetch)} 页，移除 {len(removed_paths)} 页，其余过期待刷新 {stale} 页）；"
-            f"索引：{self.root / 'TREE.md'}"
+            f"目录已同步（共 {len(entries)} 页，核心更新 {len(report)} 页，移除 {len(removed_paths)} 页，"
+            f"其余过期待刷新 {stale} 页）；索引：{self.root / 'TREE.md'}"
         )
 
     def pull(self, only=(), scopes=(), diff_lines=40, summary=False):
-        entries, _, removed = self.scan()
-        removed_paths = self._apply_structural(entries, removed) if not only and not scopes else []
+        entries, changes, removed = self.scan()
         docs_dir = self.root / "docs"
+        has_structural = bool(removed) or any(kind == "moved" for kind, _ in changes)
         if only:
             wanted = {t for s in only for t, _ in find(entries, s)}
             if not wanted:
+                if has_structural:
+                    self._commit(entries)
                 sys.exit(f"未找到页面：{', '.join(only)}")
             to_fetch = [t for t in wanted if entries[t]["type"] == "docx"]
         elif scopes:
             wanted = [t for t, e in entries.items() if matches_scope(e["path"], scopes)]
             if not wanted:
+                if has_structural:
+                    self._commit(entries)
                 sys.exit(f"未匹配范围：{', '.join(scopes)}")
-            to_fetch = [
-                t
-                for t in wanted
-                if entries[t]["type"] == "docx"
-                and (not (docs_dir / entries[t]["path"]).exists() or entries[t].get("cached_modified") != entries[t]["modified"])
-            ]
+            to_fetch = [t for t in wanted if self._needs_fetch(t, entries[t])]
         else:
-            to_fetch = [
-                t
-                for t, e in entries.items()
-                if e["type"] == "docx"
-                and (not (docs_dir / e["path"]).exists() or e.get("cached_modified") != e["modified"])
-            ]
-        report = self._fetch_and_write(entries, to_fetch)
-        self._save(entries, touched_tokens=to_fetch)
+            to_fetch = [t for t, e in entries.items() if self._needs_fetch(t, e)]
+        saved = self._commit(entries, fetched=self._fetch_bodies(entries, to_fetch))
+        if saved is None:
+            return
+        report, removed_paths = saved
         if summary:
             print(f"更新 {len(report)} 页，移除 {len(removed_paths)} 页；副本：{docs_dir}")
         else:
             print_report(report, removed_paths, len(entries), docs_dir, diff_lines)
 
-    def _fetch_and_write(self, entries, tokens):
-        docs_dir = self.root / "docs"
+    def _fetch_bodies(self, entries, tokens):
         if not tokens:
-            return []
+            return {}
         with ThreadPoolExecutor(6) as pool:
-            bodies = dict(zip(tokens, pool.map(self.fetch, (entries[t]["obj"] for t in tokens))))
-        report = []
-        for token in tokens:
-            entry = entries[token]
-            target = docs_dir / entry["path"]
-            existed = target.exists()
-            old_text = strip_header(target.read_text(encoding="utf-8")) if existed else ""
-            entry["revision"], body = bodies[token]
-            entry["cached_modified"] = entry["modified"]
-            atomic_write_text(target, header(entry, token, self.base) + body)
-            report.append(("changed" if existed else "new", entry["path"], old_text, body))
-        return report
+            return dict(zip(tokens, pool.map(self.fetch, (entries[t]["obj"] for t in tokens))))
+
+    def _fetch_and_write(self, entries, tokens):
+        fetched = self._fetch_bodies(entries, tokens)
+        if not fetched:
+            return []
+        with nonblocking_lock(self.root / ".manifest.lock") as locked:
+            if not locked:
+                print(f"警告：未取得缓存锁，跳过更新 {self.root}", file=sys.stderr)
+                return []
+            return self._write_bodies(entries, fetched, self._load_disk_nodes())
 
     def fetch(self, obj):
         doc = self.cli("docs", "+fetch", "--doc", obj, "--doc-format", "markdown")["document"]
@@ -500,7 +582,10 @@ class Mirror:
         token, entry = self._resolve_single_page(page)
         doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "with-ids")["document"]
         if doc["revision_id"] != entry.get("revision"):
-            print(f"注意：远端 revision {doc['revision_id']} 与缓存 {entry.get('revision')} 不同，建议运行 pull --doc {token}")
+            print(
+                f"注意：远端 revision {doc['revision_id']} 与缓存 {entry.get('revision')} 不同，"
+                f"建议运行 pull --doc {token}"
+            )
         blocks = list(ET.fromstring(f"<root>{doc['content']}</root>"))[1:]
         print(f"revision {doc['revision_id']}")
         for i, block in enumerate(blocks):
@@ -523,12 +608,38 @@ class Mirror:
         for element in hits[:10]:
             print(f"block {element.get('id')} <{element.tag}> {''.join(element.itertext())[:40]}")
 
-    def write_section(self, page, xml_file, heading=None, replace_all=False, allow_resource_drop=False):
+    def _check_revision(self, token, entry, rev, expected_rev, force_latest):
+        if expected_rev is not None:
+            if rev != expected_rev:
+                sys.exit(
+                    f"中止：远端 revision {rev} 与预期基准 {expected_rev} 不一致，"
+                    f"请先运行 pull --doc {token} 合并最新内容。"
+                )
+        elif not force_latest:
+            disk_ent = self._load_disk_nodes().get(token)
+            cached_rev = disk_ent.get("revision") if disk_ent is not None else entry.get("revision")
+            if isinstance(cached_rev, int) and rev != cached_rev:
+                sys.exit(
+                    f"中止：远端 revision {rev} 已偏离本地缓存基准 {cached_rev}，"
+                    f"请先运行 pull --doc {token} 合并或显式传 --force-latest。"
+                )
+
+    def write_section(
+        self,
+        page,
+        xml_file,
+        heading=None,
+        replace_all=False,
+        allow_resource_drop=False,
+        expected_rev=None,
+        force_latest=False,
+    ):
         """Atomically replace a section (or full doc) using rich DocxXML with auto-extracted Mermaid files."""
         token, entry = self._resolve_single_page(page)
         raw_xml = Path(xml_file).read_text(encoding="utf-8").strip()
         doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "with-ids")["document"]
         rev = doc["revision_id"]
+        self._check_revision(token, entry, rev, expected_rev, force_latest)
         root_children = list(ET.fromstring(f"<root>{doc['content']}</root>"))
         blocks = root_children[1:]
 
@@ -537,11 +648,7 @@ class Mirror:
             range_args = ["--start-block-id", "0", "--end-block-id", "-1"]
         else:
             idx = next(
-                (
-                    i
-                    for i, b in enumerate(blocks)
-                    if HEADING.match(b.tag) and heading in "".join(b.itertext())
-                ),
+                (i for i, b in enumerate(blocks) if HEADING.match(b.tag) and heading in "".join(b.itertext())),
                 None,
             )
             if idx is None:
@@ -564,7 +671,9 @@ class Mirror:
         if not allow_resource_drop:
             protected = find_protected_resources(target_blocks)
             if protected:
-                sys.exit(f"中止：替换范围内包含受保护资源 {', '.join(protected)}，请缩小范围或用 block_move_after 移出。")
+                sys.exit(
+                    f"中止：替换范围内包含受保护资源 {', '.join(protected)}，请缩小范围或用 block_move_after 移出。"
+                )
 
         with tempfile.TemporaryDirectory(prefix="feishu-sec-") as td:
             prepared_xml = prepare_mermaid_files(raw_xml, td)
@@ -589,16 +698,19 @@ class Mirror:
         print(f"写入完成：{entry['path']} (base rev {rev}, warnings={warnings})")
         self.pull(only=[token], summary=True)
 
-    def upsert_table_row(self, page, key, cells, heading=None):
-        """Update a matching table row (by first column text) or append a new row while preserving colgroup and styles."""
+    def upsert_table_row(self, page, key, cells, heading=None, expected_rev=None, force_latest=False):
+        """Update a matching table row (by first column text) or append a row while preserving colgroup and styles."""
         token, entry = self._resolve_single_page(page)
         doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "full")["document"]
         rev = doc["revision_id"]
+        self._check_revision(token, entry, rev, expected_rev, force_latest)
         blocks = list(ET.fromstring(f"<root>{doc['content']}</root>"))[1:]
 
         search_slice = blocks
         if heading:
-            idx = next((i for i, b in enumerate(blocks) if HEADING.match(b.tag) and heading in "".join(b.itertext())), None)
+            idx = next(
+                (i for i, b in enumerate(blocks) if HEADING.match(b.tag) and heading in "".join(b.itertext())), None
+            )
             if idx is None:
                 sys.exit(f"未找到目标标题：{heading}")
             end = find_section_end(blocks, idx, int(HEADING.match(blocks[idx].tag)[1]))
@@ -662,7 +774,9 @@ class Mirror:
                 cwd=td,
             )
         action = "更新行" if replaced else "追加行"
-        print(f"表格{action}完成：{entry['path']} [{target_key}] (base rev {rev}, warnings={res.get('warnings') or []})")
+        print(
+            f"表格{action}完成：{entry['path']} [{target_key}] (base rev {rev}, warnings={res.get('warnings') or []})"
+        )
         self.pull(only=[token], summary=True)
 
 
@@ -762,8 +876,12 @@ def main():
     sub.add_parser("status", help="List pages changed on the remote since the last sync.")
 
     pull = sub.add_parser("pull", help="Fetch changed or uncached pages (optionally scoped).")
-    pull.add_argument("--scope", action="append", default=[], help="Only fetch pages matching this directory or path prefix.")
-    pull.add_argument("--doc", action="append", default=[], help="Force refetch specific pages (token, URL, path or title).")
+    pull.add_argument(
+        "--scope", action="append", default=[], help="Only fetch pages matching this directory or path prefix."
+    )
+    pull.add_argument(
+        "--doc", action="append", default=[], help="Force refetch specific pages (token, URL, path or title)."
+    )
     pull.add_argument("--diff-lines", type=int, default=40)
     pull.add_argument("--summary", action="store_true", help="Print change counts without page diffs.")
 
@@ -771,19 +889,32 @@ def main():
     locate.add_argument("page", help="Node/obj token, mirror path or title.")
     locate.add_argument("text")
 
-    ws = sub.add_parser("write-section", help="Replace a section (or full doc) from rich DocxXML with Mermaid auto-extraction.")
+    ws = sub.add_parser(
+        "write-section", help="Replace a section (or full doc) from rich DocxXML with Mermaid auto-extraction."
+    )
     ws.add_argument("--doc", required=True, help="Target page (token, URL, path or title).")
     ws.add_argument("--xml-file", required=True, type=Path, help="Path to DocxXML payload file (in /tmp).")
     group = ws.add_mutually_exclusive_group(required=True)
     group.add_argument("--heading", help="Target heading text to replace.")
     group.add_argument("--all", action="store_true", help="Replace entire document (must start with <title>).")
-    ws.add_argument("--allow-resource-drop", action="store_true", help="Allow overwriting native whiteboards or attachments.")
+    ws.add_argument(
+        "--allow-resource-drop", action="store_true", help="Allow overwriting native whiteboards or attachments."
+    )
 
     ut = sub.add_parser("upsert-table-row", help="Update or append a row in a Feishu DocxXML table preserving styles.")
     ut.add_argument("--doc", required=True, help="Target page (token, URL, path or title).")
     ut.add_argument("--heading", help="Optional heading scoping which table to edit.")
     ut.add_argument("--key", required=True, help="Plain-text match key for the first column.")
-    ut.add_argument("--cells-json", required=True, help="JSON array of cell strings (supports inline XML like <a>, <b>, <code>).")
+    ut.add_argument(
+        "--cells-json", required=True, help="JSON array of cell strings (supports inline XML like <a>, <b>, <code>)."
+    )
+    for command in (ws, ut):
+        command.add_argument(
+            "--revision-id", type=int, default=None, help="Require this remote revision as the draft base."
+        )
+        command.add_argument(
+            "--force-latest", action="store_true", help="Ignore the cached base when no revision is specified."
+        )
 
     args = parser.parse_args()
     mirror = Mirror(json.loads(CONFIG.read_text(encoding="utf-8")), args.mirror)
@@ -797,12 +928,27 @@ def main():
     elif args.command == "locate":
         mirror.locate(args.page, args.text)
     elif args.command == "write-section":
-        mirror.write_section(args.doc, args.xml_file, heading=args.heading, replace_all=args.all, allow_resource_drop=args.allow_resource_drop)
+        mirror.write_section(
+            args.doc,
+            args.xml_file,
+            heading=args.heading,
+            replace_all=args.all,
+            allow_resource_drop=args.allow_resource_drop,
+            expected_rev=args.revision_id,
+            force_latest=args.force_latest,
+        )
     else:
         cells = json.loads(args.cells_json)
         if not isinstance(cells, list) or not cells:
             sys.exit("--cells-json 必须是非空 JSON 数组。")
-        mirror.upsert_table_row(args.doc, args.key, cells, heading=args.heading)
+        mirror.upsert_table_row(
+            args.doc,
+            args.key,
+            cells,
+            heading=args.heading,
+            expected_rev=args.revision_id,
+            force_latest=args.force_latest,
+        )
 
 
 if __name__ == "__main__":

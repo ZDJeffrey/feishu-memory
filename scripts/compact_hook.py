@@ -14,11 +14,14 @@ from urllib.parse import unquote
 CONFIG = Path(os.environ.get("FEISHU_MEMORY_CONFIG", Path.home() / ".config/feishu-memory/config.json"))
 STATE_DIR = Path(os.environ.get("FEISHU_MEMORY_STATE_DIR", Path(tempfile.gettempdir()) / "feishu-memory-sessions"))
 MAX_SCAN_BYTES = 2 * 1024 * 1024
+HOST_INJECT_RE = re.compile(r"<(environment_context|INSTRUCTIONS)>[\s\S]*?</\1>", re.IGNORECASE)
 ACTIVATION_RE = re.compile(
-    r"(?:\$|/)feishu-memory\b|skills/feishu-memory/SKILL\.md|feishu-memory/scripts/mirror\.py|\"name\"\s*:\s*\"feishu-memory\""
+    r"(?P<disable>(?:停用|关闭|禁用|退出|不再使用|disable|deactivate|stop\s+using)\s*(?:\$|/|@)?feishu-memory(?![A-Za-z0-9_/-]))"
+    r"|(?<![A-Za-z0-9_./~-])(?:\$|/|@)feishu-memory(?![A-Za-z0-9_/-])|<SKILL>[^<]*feishu-memory/SKILL\.md"
+    r"|(?:启用|开启|使用|调用|加载|enable|use|activate)\s*(?:\$|/|@)?feishu-memory(?![A-Za-z0-9_/-])",
+    re.IGNORECASE,
 )
-CACHE_DOC_RE = re.compile(r"\.cache/feishu-memory/([A-Za-z0-9_-]+)/docs/((?:\\u[0-9a-fA-F]{4}|[^\"'\\\r\n])+?\.md)")
-UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+CACHE_DOC_RE = re.compile(r"\.cache/feishu-memory/([A-Za-z0-9_-]+)/docs/([^\"'\\\r\n]+?\.md)")
 CORE_REL = "知识与协作入口/核心协作准则 · 摘要.md"
 
 
@@ -30,8 +33,10 @@ def state_path(session_id):
 def load_state(session_id):
     path = state_path(session_id)
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return {"active": False, "offset": 0, "step": 0, "active_step": -1, "docs": {}, "space": "", "last_cp": ""}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("v") == 2:
+            return data
+    return {"v": 2, "active": False, "offset": 0, "step": 0, "active_step": -1, "docs": {}, "space": "", "last_cp": ""}
 
 
 def save_state(session_id, state):
@@ -53,6 +58,66 @@ def resolve_space(state):
     return sp or "<space_id>"
 
 
+def _is_skill_call(block):
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "tool_use"
+        and block.get("name") == "Skill"
+        and isinstance(block.get("input"), dict)
+        and block["input"].get("skill") == "feishu-memory"
+    )
+
+
+def _activation_changes(record):
+    kind = record.get("type")
+    user = True
+    if kind == "USER_INPUT":
+        content = record.get("content", "")
+    elif kind == "event_msg":
+        payload = record.get("payload") or {}
+        if payload.get("type") != "user_message":
+            return
+        content = payload.get("message", "")
+    elif kind == "response_item":
+        payload = record.get("payload") or {}
+        if payload.get("type") != "message" or payload.get("role") != "user":
+            return
+        content = payload.get("content", [])
+    elif kind == "tool_use":
+        if _is_skill_call(record):
+            yield True
+        return
+    else:
+        role = record.get("role")
+        user = kind == "user" or role == "user"
+        if not user and kind != "assistant" and role != "assistant":
+            return
+        msg = record.get("message")
+        content = (msg if isinstance(msg, dict) else record).get("content", [])
+
+    if isinstance(content, list):
+        if any(_is_skill_call(b) for b in content):
+            yield True
+        content = "\n".join(
+            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") in ("text", "input_text")
+        )
+    if user and isinstance(content, str):
+        cleaned = HOST_INJECT_RE.sub(" ", content)
+        for match in ACTIVATION_RE.finditer(cleaned):
+            yield match.lastgroup != "disable"
+
+
+def _text_values(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _text_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _text_values(item)
+
+
 def scan_transcript(transcript_path, state):
     if not transcript_path:
         return None
@@ -67,30 +132,46 @@ def scan_transcript(transcript_path, state):
         fh.seek(start)
         if start > offset:
             fh.readline()
+        start_pos = fh.tell()
         raw_chunk = fh.read()
-        new_offset = fh.tell()
+
+    end = raw_chunk.rfind(b"\n")
+    if end < 0:
+        state["offset"] = start_pos
+        return None
+    raw_chunk = raw_chunk[: end + 1]
+    new_offset = start_pos + end + 1
 
     latest_cp = None
     latest_cp_step = -1
     for raw_line in raw_chunk.splitlines():
         state["step"] += 1
-        text = raw_line.decode("utf-8", errors="ignore")
-        if not state["active"] and ACTIVATION_RE.search(text):
-            state["active"] = True
-            state["active_step"] = state["step"]
-        for space, doc_rel in CACHE_DOC_RE.findall(text):
-            if not state["space"] or (Path.home() / ".cache/feishu-memory" / space).is_dir():
-                state["space"] = space
-            clean_rel = unquote(UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), doc_rel))
-            state["docs"][clean_rel] = state["step"]
-        if '"CHECKPOINT"' in text:
-            try:
-                record = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if record.get("type") == "CHECKPOINT":
-                latest_cp = str(record.get("step_index") or state["step"])
-                latest_cp_step = state["step"]
+        try:
+            record = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+
+        for active in _activation_changes(record):
+            if active:
+                if not state["active"]:
+                    state["active"] = True
+                    state["active_step"] = state["step"]
+            else:
+                state["active"] = False
+                state["precompact_ready"] = False
+                state["docs"] = {}
+                was_active = False
+        if state["active"]:
+            for text in _text_values(record):
+                for space, doc_rel in CACHE_DOC_RE.findall(text):
+                    if not state["space"] or (Path.home() / ".cache/feishu-memory" / space).is_dir():
+                        state["space"] = space
+                    state["docs"][unquote(doc_rel)] = state["step"]
+        if record.get("type") == "CHECKPOINT":
+            latest_cp = str(record.get("step_index") or state["step"])
+            latest_cp_step = state["step"]
 
     state["offset"] = new_offset
     if not state["active"] or not latest_cp:
@@ -123,7 +204,9 @@ def build_prompt(state):
             dist = max(1, cur_step - step)
             lines.append(f"   - [约 {dist} 步前] {docs_root / rel}")
     lines.append(
-        "请结合压缩摘要中的当前任务（Next Steps），按需重新读取《核心协作准则 · 摘要.md》及当前阶段仍需遵循的 1–3 篇飞书文档（已结束阶段的旧规范无需重读）；若用户在长会话期间更新过飞书内容，可先运行 mirror.py sync。"
+        "请结合压缩摘要中的当前任务（Next Steps），按需重新读取《核心协作准则 · 摘要.md》"
+        "及当前阶段仍需遵循的 1–3 篇飞书文档（已结束阶段的旧规范无需重读）；"
+        "若用户在长会话期间更新过飞书内容，可先运行 mirror.py sync。"
     )
     return "\n".join(lines)
 
@@ -160,7 +243,9 @@ def run():
             state["last_cp"] = cp
             save_state(session_id, state)
             msg = build_prompt(state)
-            sys.stdout.write(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False) + "\n")
+            sys.stdout.write(
+                json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False) + "\n"
+            )
             return
         save_state(session_id, state)
         sys.stdout.write("{}\n")
