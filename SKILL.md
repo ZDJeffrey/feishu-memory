@@ -5,7 +5,7 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 # Feishu Memory
 
-飞书 Wiki 保存远程记忆与项目知识，本机配置只保存 CLI profile 与 Wiki 入口，认证凭据由 `lark-cli` 管理。主 Agent 直接调用 `mirror.py` 与 `lark-cli` 完成同步、按需检索与原子富 XML 写回，100% 掌控正文措辞、表格结构与 Mermaid 逻辑；轻量级子 Agent 仅承接复杂 L2 DSL/SVG 画板多轮布局校验或纯机械节点搬运，不代写正文。
+飞书 Wiki 保存远程记忆与项目知识，本机配置只保存 CLI profile 与 Wiki 入口，认证凭据由 `lark-cli` 管理。主 Agent 直接调用 `mirror.py` 与 `lark-cli` 完成同步、按需检索与原子富 XML 写回，100% 掌控正文措辞、表格结构与 Mermaid 逻辑（轻量级子 Agent 仅承接复杂 L2 DSL/SVG 画板多轮布局校验或纯机械节点搬运，不代写正文）；工程编码与广度检索按强制下放阈值自动派发子 Agent（主控直改代码限 `≤2 文件且 ≤100 行`，超出或 `≥5 文件` 检索默认派同平台原生 subagent，显式声明跨平台时经 `agent-bridge` 混用）。
 
 仅当用户在当前会话显式引入本技能（点选、@ 引用、`$feishu-memory`、`/feishu-memory` 或明确要求）时启用，并持续至用户停用；子 Agent 仅继承父任务显式传递的启用状态。`install.py` 默认通过符号链接共享单份 Git 仓库并注册 Fail-Open 上下文压缩唤醒 Hook，不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。
 
@@ -30,7 +30,7 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 | git commit | `Agent 记忆/个人偏好档案.md` 的 Git 提交章节 |
 | 环境或 GPU 工作 | `Agent 记忆/个人偏好档案.md` 环境章节 + `开发机与运行环境/` 对应档案 |
 | 文档与论文写作 | `Agent 记忆/写作规范.md`；结构骨架读 `任务交付与文档组织.md`；论文追加 `论文写作规范.md` |
-| 分派子 Agent | `Agent 记忆/模型能力与任务分配.md` 与 [Agent 协作](references/agent-collaboration.md) |
+| 多 Agent 分工与跨平台桥接 | `Agent 记忆/模型能力与任务分配.md` 与 [Agent 协作](references/agent-collaboration.md)；显式跨平台点名时配合 `agent-bridge`（知识库 `agent-bridge.md`） |
 | 维护 feishu-memory 技能 | `记忆系统/建设指南.md` 的技能维护与发布章节 |
 | 项目接续、学习或排障 | 目标根目录的二级概述页 → 相关子页面章节，或 `Debug 记录/` |
 
