@@ -18,13 +18,29 @@ python3 scripts/install.py
 
 `install.py` 默认将 Codex、Antigravity 与 Claude Code 的技能目录通过符号链接指向当前本地克隆仓库（支持 `--copy` 回退复制模式），并幂等注册 Fail-Open 上下文压缩恢复 Hook（支持 `--no-hooks` 跳过、`--uninstall-hooks` 一键卸载），不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。使用时在对话中显式引入 `/feishu-memory` 或 `$feishu-memory`。
 
+### 迁移已安装的 Git 源目录
+
+在本机终端，从已安装仓库进入。示例使用 Codex 的现有入口，无需在各平台分别复制仓库。
+
+```bash
+cd "$HOME/.codex/skills/feishu-memory"
+git pull --ff-only
+python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory"
+python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory" --apply
+```
+
+默认只预检。确认列出的源、目标、软链接和 Hook 后再带 `--apply` 执行。迁移要求单工作树、工作区干净、同一文件系统、目标父目录存在且目标未被占用。它会保留原路径作为软链接，更新已有的 Codex、Antigravity 和 Claude Code 入口与匹配的 Hook 命令。未安装的平台保持原样。请暂停同时修改这些配置的任务。迁移后可用 `git -C "$HOME/Documents/feishu-memory" status -sb` 核对。
+
+软链接只解决共享路径。宿主仍需对实际目标目录有写权限。维护源码时把目标目录作为可写项目打开。飞书授权凭据与缓存目录另行管理。
+
 ## 核心流程
 
 1. **首次配置**：按 [首次配置](references/setup.md) 安装 `lark-cli`、绑定 App ID 并完成浏览器授权，自动连接“知识与协作入口”并写入 `~/.config/feishu-memory/config.json`。
 2. **秒级启动与多机同步**：主 Agent 运行 `python3 scripts/mirror.py sync`，并行同步目录元数据、更新核心规范页、生成本地 `TREE.md`，并按 24 小时周期执行非阻塞 Git 快进更新与 `lark-cli` 被动版本感知；进入具体项目时运行 `mirror.py pull --scope <目录>` 懒加载目标子树。
 3. **压缩后按需重装**：仅在启用过 `feishu-memory` 的会话发生上下文压缩后，Fail-Open Hook 自动注入一次最近访问文档清单，引导 Agent 按当前阶段按需重读必要飞书规范并丢弃过期上下文。
 4. **原子富 XML 写回与 Mermaid 优先**：主 Agent 100% 负责正文与结构撰写，直接调用 `mirror.py write-section` 或 `mirror.py upsert-table-row` 单步完成基准版本校验、富格式 DocxXML 替换、Mermaid `.mmd` 自动抽离、受保护资源熔断与单页缓存刷新（支持 `--revision-id REV` 指定预期基准或 `--force-latest` 基于远端最新版本写入）；常规流程图、时序图与架构图默认使用 `<whiteboard type="mermaid">`。
-5. **安全红线**：写入限于记忆 Wiki 空间；删除/移动节点、权限变更、整篇 `overwrite` 及扩大外部范围前必须取得用户确认。
+5. **HTML5 交互**。需要逐步理解运行机制、观察指标跨越阈值或检验学习效果时，按 [交互设计](references/html5.md) 复用时间线、容量图与自测卡。共享源表的选择与维护见 [图表规范](references/visualization.md)。
+6. **安全红线**：写入限于记忆 Wiki 空间；删除/移动节点、权限变更、整篇 `overwrite` 及扩大外部范围前必须取得用户确认。
 
 ## 验证
 

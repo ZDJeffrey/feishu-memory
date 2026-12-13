@@ -3,6 +3,8 @@
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import compact_hook  # noqa: E402
 import install  # noqa: E402
 import mirror  # noqa: E402
+import relocate  # noqa: E402
 
 MIRROR_CONFIG = {"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}
 
@@ -136,6 +139,152 @@ class InstallAndHooksChecks(unittest.TestCase):
                 install.main()
         self.assertIn("feishu-memory-compact", json.loads((iso / ".gemini/config/hooks.json").read_text("utf-8")))
         self.assertEqual(json.loads((iso / ".codex/hooks.json").read_text("utf-8")), {})
+
+    def test_copy_includes_capacity_asset(self):
+        source = Path(install.__file__).resolve().parents[1]
+        target = install.install_skill_dir(source, self.path / "copy", use_copy=True)
+        self.assertEqual((target / "assets/capacity.html").read_bytes(), (source / "assets/capacity.html").read_bytes())
+
+
+class RelocationChecks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.source = self.home / "old checkout"
+        self.target = self.home / "new checkout's path"
+        self.script = self.source / "scripts/relocate.py"
+        self.script.parent.mkdir(parents=True)
+        shutil.copyfile(relocate.__file__, self.script)
+        (self.source / "SKILL.md").write_text("feishu-memory\n", encoding="utf-8")
+        (self.source / ".gitignore").write_text("config.local.json\n", encoding="utf-8")
+        (self.source / "config.local.json").write_text("{}\n", encoding="utf-8")
+        self.git("init", "--quiet")
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "setup")
+        self.codex = self.home / "coding home"
+        self.agy = self.home / ".gemini/config"
+        self.codex_link = self.codex / "skills/feishu-memory"
+        self.agy_link = self.agy / "plugins/migrated-settings/skills/feishu-memory"
+        self.codex_link.parent.mkdir(parents=True)
+        self.agy_link.parent.mkdir(parents=True)
+        self.codex_link.symlink_to("../../old checkout")
+        self.agy_link.symlink_to(self.source)
+        self.codex_hooks = self.codex / "hooks.json"
+        self.agy_hooks = self.agy / "hooks.json"
+        install.update_codex_or_claude_hooks(self.codex_hooks, self.source / relocate.HOOK, "codex")
+        install.update_agy_hooks(self.agy_hooks, self.source / relocate.HOOK)
+        self.unrelated = self.agy / "skills/feishu-memory"
+        self.unrelated.parent.mkdir()
+        self.unrelated.symlink_to(self.home / "another skill checkout")
+        data = json.loads(self.codex_hooks.read_bytes())
+        data["hooks"]["PreCompact"][0]["hooks"].append({"type": "command", "command": "echo unchanged"})
+        data["example"] = str(self.source / relocate.HOOK)
+        self.codex_hooks.write_text(json.dumps(data), encoding="utf-8")
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.source, check=True, capture_output=True, text=True).stdout
+
+    def run_relocation(self, *args):
+        with (
+            patch.object(Path, "home", return_value=self.home),
+            patch.dict(os.environ, {"CODEX_HOME": str(self.codex)}),
+            patch.object(relocate, "__file__", str(self.script)),
+            patch.object(sys, "argv", [str(self.script), str(self.target), *args]),
+            redirect_stdout(StringIO()) as output,
+        ):
+            relocate.main()
+        return output.getvalue()
+
+    def test_preflight_move_and_rerun(self):
+        original_head = self.git("rev-parse", "HEAD")
+        original_hooks = self.codex_hooks.read_bytes()
+        self.assertIn("Preflight complete", self.run_relocation())
+        self.assertEqual(self.codex_hooks.read_bytes(), original_hooks)
+        self.assertFalse(self.target.exists())
+        self.assertIn("Relocated checkout", self.run_relocation("--apply"))
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.target), original_head)
+        self.assertEqual((self.target / "config.local.json").read_bytes(), b"{}\n")
+        for link in (self.source, self.codex_link, self.agy_link):
+            self.assertEqual(link.readlink(), self.target)
+        self.assertEqual(self.unrelated.readlink(), self.home / "another skill checkout")
+        self.assertFalse((self.home / ".claude").exists())
+        before = json.loads(original_hooks)
+        after = json.loads(self.codex_hooks.read_bytes())
+        for event in ("PreCompact", "SessionStart"):
+            original = before["hooks"][event][0]["hooks"][0]["command"]
+            actual = after["hooks"][event][0]["hooks"][0]["command"]
+            expected = shlex.split(original)
+            expected[1] = str(self.target / relocate.HOOK)
+            self.assertEqual(shlex.split(actual), expected)
+            before["hooks"][event][0]["hooks"][0]["command"] = actual
+        self.assertEqual(after, before)
+        agy = json.loads(self.agy_hooks.read_bytes())[install.HOOK_NAME]["PreInvocation"][0]
+        self.assertEqual(shlex.split(agy["command"])[1], str(self.target / relocate.HOOK))
+        self.assertIn("already at", self.run_relocation("--apply"))
+
+    def test_conflicts_and_dirty_checkout_abort(self):
+        self.target.symlink_to(self.home / "missing")
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            self.run_relocation("--apply")
+        self.assertIn("Destination already exists", error.getvalue())
+        self.assertTrue(self.target.is_symlink())
+        self.target.unlink()
+        self.target.mkdir()
+        with self.assertRaises(FileExistsError):
+            relocate._move_checkout(self.source, self.target)
+        self.assertTrue(self.target.is_dir())
+        self.target.rmdir()
+        (self.source / "untracked").touch()
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            self.run_relocation("--apply")
+        self.assertIn("dirty checkout", error.getvalue())
+        self.assertFalse(self.target.exists())
+
+    def test_linked_worktree_aborts(self):
+        self.git("worktree", "add", "--quiet", "--detach", str(self.home / "linked"))
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            self.run_relocation("--apply")
+        self.assertIn("Expected a single worktree", error.getvalue())
+        self.assertFalse(self.target.exists())
+
+    def test_existing_claude_installation(self):
+        claude = self.home / ".claude"
+        skill = claude / "skills/feishu-memory"
+        skill.parent.mkdir(parents=True)
+        skill.symlink_to(self.source)
+        settings = claude / "settings.json"
+        install.update_codex_or_claude_hooks(settings, self.source / relocate.HOOK, "claude")
+        self.run_relocation("--apply")
+        self.assertEqual(skill.readlink(), self.target)
+        handler = json.loads(settings.read_bytes())["hooks"]["SessionStart"][0]["hooks"][0]
+        self.assertEqual(shlex.split(handler["command"])[1], str(self.target / relocate.HOOK))
+
+    def test_late_failure_rolls_back_original_files_and_checkout(self):
+        original_codex = self.codex_hooks.read_bytes()
+        original_agy = self.agy_hooks.read_bytes()
+        original_replace = os.replace
+
+        def replace(source, target):
+            if target == self.agy_hooks and source.name == "replacement":
+                raise OSError("injected late failure")
+            original_replace(source, target)
+
+        with (
+            patch.object(relocate.os, "replace", replace),
+            redirect_stderr(StringIO()) as error,
+            self.assertRaises(SystemExit),
+        ):
+            self.run_relocation("--apply")
+        self.assertIn("injected late failure", error.getvalue())
+        self.assertFalse(self.source.is_symlink())
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.codex_link.readlink(), Path("../../old checkout"))
+        self.assertEqual(self.agy_link.readlink(), self.source)
+        self.assertEqual(self.codex_hooks.read_bytes(), original_codex)
+        self.assertEqual(self.agy_hooks.read_bytes(), original_agy)
+        self.assertIn("Relocated checkout", self.run_relocation("--apply"))
 
 
 class FailOpenCompactHookChecks(unittest.TestCase):

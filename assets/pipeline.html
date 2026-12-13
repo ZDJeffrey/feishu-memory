@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="通过共享时间轴，观察逐层权重搬运与计算的串行和双缓冲调度。">
+<title>双缓冲能隐藏多少搬运时间？</title>
+<style>
+* { box-sizing:border-box; }
+:root { color-scheme:light dark; --bg:#f6faf8; --panel:#fff; --ink:#173630; --sub:#4e6b64; --line:#d1e2dc; --track:#e5efeb; --copy:#328d80; --compute:#345b9c; --accent:#075d55; --cursor:#df6a38; --soft:#e2f1eb; }
+@media(prefers-color-scheme:dark) { :root { --bg:#132b27; --panel:#1c3731; --ink:#e8f4ef; --sub:#afc9bf; --line:#3a5850; --track:#2b463e; --copy:#60c8ad; --compute:#91adf1; --accent:#a0e6d4; --cursor:#ffae7a; --soft:#29483f; } }
+body { margin:0; background:transparent; color:var(--ink); font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+main { padding:24px clamp(15px,3.5vw,30px); border:1px solid var(--line); border-radius:14px; background:var(--bg); }
+header { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; }
+h1 { margin:0; font-size:clamp(19px,3vw,23px); line-height:1.35; } .subtitle,.note { color:var(--sub); font-size:12px; }
+.intro { margin:9px 0 21px; color:var(--sub); font-size:13px; line-height:1.6; }
+.controls { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.control { padding:13px 15px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
+.control-head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; }
+label { font-size:13px; font-weight:700; } output { color:var(--accent); font-size:18px; font-weight:750; font-variant-numeric:tabular-nums; }
+input[type=range] { width:100%; margin:10px 0 0; accent-color:var(--copy); cursor:pointer; }
+.range-ends { display:flex; justify-content:space-between; color:var(--sub); font-size:10px; }
+.summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin:20px 0 18px; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+.metric { padding:11px 12px; background:var(--panel); } .metric + .metric { border-left:1px solid var(--line); } .metric span { display:block; color:var(--sub); font-size:11px; } .metric strong { display:block; margin-top:4px; font-size:clamp(16px,2.7vw,21px); font-variant-numeric:tabular-nums; white-space:nowrap; } .metric.highlight { background:var(--soft); }
+.legend { display:flex; flex-wrap:wrap; gap:9px 17px; margin-bottom:14px; color:var(--sub); font-size:12px; } .legend span { display:flex; align-items:center; gap:6px; } .swatch { width:15px; height:8px; border-radius:3px; background:var(--copy); } .swatch.compute { background:var(--compute); } .swatch.cursor { width:2px; height:13px; background:var(--cursor); }
+.chart { padding:15px; background:var(--panel); border:1px solid var(--line); border-radius:11px; }
+.chart-head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; margin-bottom:14px; } .chart-head strong { font-size:13px; } .chart-head span { font-size:11px; color:var(--sub); }
+.axis, .lane { display:grid; grid-template-columns:42px minmax(0,1fr); gap:8px; } .axis { margin-bottom:5px; } .ticks { display:flex; justify-content:space-between; color:var(--sub); font-size:10px; font-variant-numeric:tabular-nums; }
+.scheme + .scheme { margin-top:17px; padding-top:15px; border-top:1px solid var(--line); }
+.scheme-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:8px; font-size:13px; } .scheme-head strong { font-size:14px; } .scheme-head span { color:var(--sub); font-size:11px; }
+.lanes { display:grid; gap:7px; } .lane { align-items:center; } .lane-label { color:var(--sub); font-size:11px; white-space:nowrap; }
+.track { height:26px; position:relative; border-radius:5px; background:var(--track); }
+.bar { position:absolute; top:0; height:100%; min-width:0; overflow:hidden; border-radius:4px; border:1px solid var(--panel); background:var(--copy); color:#fff; font-size:11px; font-weight:700; line-height:24px; text-align:center; text-overflow:clip; white-space:nowrap; }
+.bar.compute { background:var(--compute); } .bar.active { outline:2px solid var(--ink); outline-offset:-2px; z-index:2; } .bar.done { opacity:.58; }
+.cursor-line { position:absolute; top:-3px; bottom:-3px; left:var(--position); width:2px; background:var(--cursor); z-index:3; pointer-events:none; transform:translateX(-1px); }
+.transport { margin-top:18px; } .transport-top { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; align-items:center; } .buttons { display:flex; gap:6px; flex-wrap:wrap; }
+button { border:1px solid var(--line); border-radius:7px; background:var(--panel); color:var(--ink); padding:8px 11px; cursor:pointer; font:inherit; font-size:12px; font-weight:700; } button:hover { border-color:var(--copy); } button.primary { background:var(--accent); border-color:var(--accent); color:var(--bg); min-width:72px; } button:disabled { opacity:.45; cursor:default; }
+:focus-visible { outline:3px solid var(--cursor); outline-offset:3px; } .time { color:var(--sub); font-size:12px; font-variant-numeric:tabular-nums; } .time strong { color:var(--ink); }
+.progress-label { display:block; margin-top:14px; font-size:12px; color:var(--sub); } #progress { margin-top:5px; }
+.status { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:13px; } .status-item { padding:10px 12px; border-radius:8px; background:var(--soft); font-size:12px; line-height:1.55; } .status-item strong { display:block; margin-bottom:2px; color:var(--accent); }
+.note { margin:16px 0 0; line-height:1.65; } .error { font-size:13px; font-weight:700; }
+@media(max-width:420px) { main { padding:19px 14px; } .control { padding:11px; } .summary { grid-template-columns:repeat(2,minmax(0,1fr)); } .metric:nth-child(3) { border-left:0; border-top:1px solid var(--line); } .metric:nth-child(4) { border-top:1px solid var(--line); } .chart { padding:12px 9px; } .axis,.lane { grid-template-columns:36px minmax(0,1fr); gap:5px; } .status { grid-template-columns:1fr; } }
+@media(prefers-reduced-motion:reduce) { * { scroll-behavior:auto !important; } }
+</style>
+</head>
+<body>
+<main>
+<header><h1>双缓冲能隐藏多少搬运时间？</h1><span class="subtitle" id="subtitle">理想模型 · 4 层 · 单位 ms</span></header>
+<p class="intro">让下一层的权重搬运与当前层的计算重叠，观察总耗时如何变化。</p>
+<noscript><p class="error">此交互图需要启用 JavaScript。</p></noscript>
+<div id="app" hidden>
+<div class="controls">
+  <div class="control"><div class="control-head"><label for="copy">每层 H2D 搬运</label><output id="copy-value" for="copy"></output></div><input id="copy" type="range" min="1" max="8" step="1"><div class="range-ends"><span>1 ms</span><span>8 ms</span></div></div>
+  <div class="control"><div class="control-head"><label for="compute">每层计算</label><output id="compute-value" for="compute"></output></div><input id="compute" type="range" min="1" max="8" step="1"><div class="range-ends"><span>1 ms</span><span>8 ms</span></div></div>
+</div>
+<div class="summary" aria-label="耗时对比"><div class="metric"><span>串行</span><strong id="serial-total"></strong></div><div class="metric"><span>双缓冲</span><strong id="buffer-total"></strong></div><div class="metric highlight"><span>节省</span><strong id="saved"></strong></div><div class="metric highlight"><span>加速</span><strong id="speedup"></strong></div></div>
+<div class="legend" aria-label="图例"><span><i class="swatch" aria-hidden="true"></i>H2D 搬运</span><span><i class="swatch compute" aria-hidden="true"></i>计算</span><span><i class="swatch cursor" aria-hidden="true"></i>当前时间</span></div>
+<div class="chart"><div class="chart-head"><strong>共享时间轴</strong><span>数字表示层号</span></div><div class="axis"><span></span><div class="ticks"><span>0</span><span id="axis-middle"></span><span id="axis-end"></span></div></div><div id="schemes"></div></div>
+<div class="transport"><div class="transport-top"><div class="buttons"><button id="previous" type="button">上一步</button><button id="play" class="primary" type="button">播放</button><button id="next" type="button">下一步</button><button id="reset" type="button">复位</button></div><div class="time">当前 <strong id="time"></strong> / <span id="duration"></span></div></div><label class="progress-label" for="progress">拖动查看任意时刻</label><input id="progress" type="range" min="0" step="0.01" value="0" aria-label="时间轴进度"></div>
+<div class="status" aria-label="双缓冲当前状态"><div class="status-item"><strong>H2D 搬运</strong><span id="copy-status"></span></div><div class="status-item"><strong>计算</strong><span id="compute-status"></span></div></div>
+</div>
+<p id="error" class="error" hidden>配置有误，无法显示时间轴。</p>
+<p class="note">两条流可无干扰地并行。第 i 层搬运复用第 i−2 层的缓冲区，需等该层计算完成。模型忽略资源争用和调度开销。</p>
+</main>
+<script id="pipeline-data" type="application/json">{"layers":4,"copy":3,"compute":5}</script>
+<script>
+(() => {
+  const data = JSON.parse(document.getElementById('pipeline-data').textContent);
+  if (!Number.isInteger(data.layers) || data.layers < 1 || data.layers > 8 ||
+      ![data.copy, data.compute].every(value => Number.isInteger(value) && value >= 1 && value <= 8)) {
+    document.getElementById('error').hidden = false; return;
+  }
+  const get = id => document.getElementById(id);
+  const copyInput = get('copy'), computeInput = get('compute'), progress = get('progress');
+  let serial, buffered, total, events, current = 0, frame = 0, lastTick = 0, bars = [];
+  copyInput.value = data.copy; computeInput.value = data.compute;
+  get('subtitle').textContent = `理想模型 · ${data.layers} 层 · 单位 ms`;
+  function schedule(copy, compute, overlap) {
+    const copies = [], computes = [];
+    for (let i = 0; i < data.layers; i++) {
+      const copyStart = overlap ? Math.max(i ? copies[i - 1].end : 0, i >= 2 ? computes[i - 2].end : 0) : (i ? computes[i - 1].end : 0);
+      copies.push({start:copyStart, end:copyStart + copy, layer:i + 1});
+      const computeStart = Math.max(copies[i].end, i ? computes[i - 1].end : 0);
+      computes.push({start:computeStart, end:computeStart + compute, layer:i + 1});
+    }
+    return {copies, computes, end:computes[computes.length - 1].end};
+  }
+  function element(tag, className, text) {
+    const node = document.createElement(tag); node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function makeScheme(name, plan) {
+    const section = element('section', 'scheme'), head = element('div', 'scheme-head');
+    head.append(element('strong', '', name), element('span', '', `完成于 ${plan.end} ms`));
+    const lanes = element('div', 'lanes');
+    for (const [label, tasks, kind] of [['H2D', plan.copies, 'copy'], ['计算', plan.computes, 'compute']]) {
+      const lane = element('div', 'lane'), track = element('div', 'track');
+      lane.append(element('span', 'lane-label', label), track);
+      for (const task of tasks) {
+        const bar = element('div', `bar ${kind}`, String(task.layer));
+        const description = `${name}，第 ${task.layer} 层${label}，${task.start} 至 ${task.end} ms`;
+        bar.style.left = `${task.start / total * 100}%`; bar.style.width = `${(task.end - task.start) / total * 100}%`;
+        bar.title = description; bar.setAttribute('aria-label', description); track.append(bar); bars.push({bar, task});
+      }
+      const cursor = element('span', 'cursor-line'); cursor.setAttribute('aria-hidden', 'true'); track.append(cursor); lanes.append(lane);
+    }
+    section.append(head, lanes); return section;
+  }
+  function status(kind) {
+    const tasks = kind === 'copy' ? buffered.copies : buffered.computes;
+    const active = tasks.find(task => task.start <= current && current < task.end);
+    if (active) return `正在${kind === 'copy' ? '搬运' : '计算'}第 ${active.layer} 层，${active.end} ms 结束`;
+    const next = tasks.find(task => task.start > current);
+    if (!next) return '全部完成';
+    const i = next.layer - 1;
+    if (kind === 'compute') {
+      const reasons = [];
+      if (buffered.copies[i].end > current) reasons.push(`第 ${next.layer} 层搬运（${buffered.copies[i].end} ms 结束）`);
+      if (i && buffered.computes[i - 1].end > current) reasons.push(`第 ${i} 层计算（${buffered.computes[i - 1].end} ms 结束）`);
+      return `等待${reasons.join('和')}。${next.start} ms 开始第 ${next.layer} 层计算`;
+    }
+    const reasons = [];
+    if (i && buffered.copies[i - 1].end > current) reasons.push(`第 ${i} 层搬运（${buffered.copies[i - 1].end} ms 结束）`);
+    if (i >= 2 && buffered.computes[i - 2].end > current) reasons.push(`第 ${i - 1} 层计算释放缓冲区（${buffered.computes[i - 2].end} ms 结束）`);
+    return `等待${reasons.join('和')}。${next.start} ms 开始搬运第 ${next.layer} 层`;
+  }
+  function pause() { if (frame) cancelAnimationFrame(frame); frame = 0; lastTick = 0; get('play').textContent = '播放'; }
+  function display() {
+    const value = Number(current.toFixed(2));
+    progress.value = value; progress.setAttribute('aria-valuetext', `${value} 毫秒，共 ${total} 毫秒`);
+    get('time').textContent = `${value} ms`;
+    document.querySelectorAll('.cursor-line').forEach(node => node.style.setProperty('--position', `${current / total * 100}%`));
+    bars.forEach(({bar, task}) => { bar.classList.toggle('active', task.start <= current && current < task.end); bar.classList.toggle('done', task.end <= current); });
+    get('copy-status').textContent = status('copy'); get('compute-status').textContent = status('compute');
+    get('previous').disabled = current <= 0; get('next').disabled = current >= total;
+  }
+  function rebuild() {
+    pause(); current = 0; bars = [];
+    const copy = Number(copyInput.value), compute = Number(computeInput.value);
+    serial = schedule(copy, compute, false); buffered = schedule(copy, compute, true); total = serial.end;
+    events = [...new Set([0, total, ...[serial, buffered].flatMap(plan => [...plan.copies, ...plan.computes].flatMap(task => [task.start, task.end]))])].sort((a, b) => a - b);
+    get('copy-value').textContent = `${copy} ms`; get('compute-value').textContent = `${compute} ms`;
+    get('serial-total').textContent = `${serial.end} ms`; get('buffer-total').textContent = `${buffered.end} ms`;
+    get('saved').textContent = `${serial.end - buffered.end} ms`; get('speedup').textContent = `${(serial.end / buffered.end).toFixed(2)}×`;
+    get('axis-middle').textContent = `${total / 2}`; get('axis-end').textContent = `${total} ms`; get('duration').textContent = `${total} ms`; progress.max = total;
+    const schemes = get('schemes'); schemes.replaceChildren(makeScheme('串行', serial), makeScheme('双缓冲', buffered)); display();
+  }
+  function tick(timestamp) {
+    if (!lastTick) lastTick = timestamp;
+    current = Math.min(total, current + (timestamp - lastTick) * total / 10000); lastTick = timestamp; display();
+    if (current >= total) pause(); else frame = requestAnimationFrame(tick);
+  }
+  get('play').addEventListener('click', () => {
+    if (frame) { pause(); return; }
+    if (current >= total) current = 0;
+    get('play').textContent = '暂停'; frame = requestAnimationFrame(tick); display();
+  });
+  get('previous').addEventListener('click', () => { pause(); current = events.filter(time => time < current - 0.00001).at(-1) ?? 0; display(); });
+  get('next').addEventListener('click', () => { pause(); current = events.find(time => time > current + 0.00001) ?? total; display(); });
+  get('reset').addEventListener('click', () => { copyInput.value = data.copy; computeInput.value = data.compute; rebuild(); });
+  progress.addEventListener('input', () => { pause(); current = Number(progress.value); display(); });
+  copyInput.addEventListener('input', rebuild); computeInput.addEventListener('input', rebuild);
+  rebuild(); get('app').hidden = false;
+})();
+</script>
+</body>
+</html>

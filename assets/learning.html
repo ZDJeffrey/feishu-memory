@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="通过三道自测题练习理想模型下的双缓冲流水线分析。">
+<title>双缓冲 · 先预测，再验证</title>
+<style>
+* { box-sizing:border-box; }
+:root { color-scheme:light dark; --bg:#f6faf8; --ink:#173630; --sub:#4e6b64; --line:#d1e2dc; --track:#e2eeea; --accent:#08796c; --selected:#075d55; --soft:#e3f2eb; }
+@media (prefers-color-scheme:dark) { :root { --bg:#132b27; --ink:#e8f4ef; --sub:#afc9bf; --line:#3a5850; --track:#2b463e; --accent:#61d4ba; --selected:#a0e6d4; --soft:#213f36; } }
+body { margin:0; background:transparent; color:var(--ink); font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+main { width:100%; max-width:100%; padding:24px clamp(16px,3.5vw,30px); border:1px solid var(--line); border-radius:14px; background:var(--bg); }
+header { display:flex; justify-content:space-between; align-items:baseline; gap:10px; flex-wrap:wrap; }
+h1 { margin:0; font-size:clamp(19px,3vw,23px); line-height:1.35; } .eyebrow,.model,.progress-text { color:var(--sub); font-size:12px; } .model { margin:8px 0 22px; line-height:1.6; }
+.progress-head { display:flex; justify-content:space-between; gap:12px; font-size:12px; font-weight:700; } .progress { height:5px; margin:9px 0 23px; background:var(--track); border-radius:8px; } .progress-fill { height:100%; background:var(--accent); border-radius:8px; }
+h2 { margin:0 0 16px; font-size:17px; line-height:1.55; } button { font:inherit; cursor:pointer; } button:focus-visible { outline:3px solid var(--accent); outline-offset:3px; }
+.hint-button { padding:0; border:0; color:var(--selected); background:transparent; font-size:13px; font-weight:700; text-decoration:underline; text-underline-offset:3px; } .hint { margin:10px 0 0; color:var(--sub); font-size:13px; line-height:1.65; }
+.choices { display:grid; gap:9px; margin:20px 0 0; } .choice { display:flex; align-items:baseline; gap:10px; width:100%; padding:12px 14px; border:1px solid var(--line); border-radius:8px; text-align:left; background:transparent; color:var(--ink); font-size:14px; line-height:1.5; } .choice:not(:disabled):hover { border-color:var(--accent); background:var(--soft); } .choice:disabled { cursor:default; opacity:1; } .choice.chosen { border:2px solid var(--accent); padding:11px 13px; background:var(--soft); } .letter { color:var(--sub); font-size:12px; font-weight:700; }
+.feedback { margin-top:16px; padding:14px; border-left:3px solid var(--accent); border-radius:0 8px 8px 0; background:var(--soft); font-size:13px; line-height:1.65; } .feedback p { margin:4px 0 0; } .feedback strong { font-size:14px; }
+.actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:20px; } .action { border:1px solid var(--selected); border-radius:7px; padding:9px 14px; color:var(--bg); background:var(--selected); font-size:13px; font-weight:700; } .secondary { color:var(--ink); background:transparent; border-color:var(--line); } .action:hover { filter:brightness(.93); } .result { margin:14px 0; line-height:1.7; } .note { margin:20px 0 0; color:var(--sub); font-size:12px; line-height:1.6; } [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+<header><h1 id="title">双缓冲 · 先预测，再验证</h1><span class="eyebrow">互动自测</span></header>
+<p class="model">以下题目均采用理想模型，假设搬运与计算可按双缓冲规则重叠。</p>
+<noscript><p>此自测需要启用 JavaScript。请阅读正文和明细。</p></noscript>
+<div id="app" hidden>
+<div class="progress-head"><span id="progress-label"></span><span id="progress-count" class="progress-text"></span></div>
+<div id="progress" class="progress" role="progressbar" aria-label="本轮进度" aria-valuemin="0"><div id="progress-fill" class="progress-fill"></div></div>
+<section id="question" aria-labelledby="prompt"><h2 id="prompt" tabindex="-1"></h2><button id="hint-button" class="hint-button" type="button" aria-expanded="false" aria-controls="hint">查看提示</button><p id="hint" class="hint" hidden></p><div id="choices" class="choices" aria-label="选择答案"></div><div id="feedback" class="feedback" role="status" hidden></div><div class="actions"><button id="next" class="action" type="button" hidden>下一题</button></div></section>
+<section id="complete" hidden aria-labelledby="complete-title"><h2 id="complete-title" tabindex="-1">本轮完成</h2><p id="result" class="result"></p><p id="retry-result" class="note"></p><div class="actions"><button id="retry" class="action" type="button">只重练错题</button><button id="restart" class="action secondary" type="button">全部重来</button></div></section>
+</div>
+<p id="error" hidden>题目数据无法显示，请阅读正文和明细。</p>
+<p class="note">不计时。答题状态仅保留在当前页面。</p>
+</main>
+<script id="lesson-data" type="application/json">
+{"title":"双缓冲 · 先预测，再验证","cards":[{"prompt":"4 层各搬运 3 ms、计算 5 ms，连续双缓冲的总时长是多少？","hint":"第一层能否在计算前省去搬运？之后哪一阶段决定流水线节奏？","choices":[{"label":"20 ms","feedback":"只计算了 4 次计算，漏掉了第一层计算前的 3 ms 搬运。"},{"label":"23 ms","feedback":"首层搬运 3 ms 后，4 层计算各需 5 ms。后续搬运均被计算覆盖，总计 3 + 4 × 5 = 23 ms。"},{"label":"32 ms","feedback":"这是逐层串行累加。双缓冲允许后续搬运与当前计算重叠。"}],"answer":1},{"prompt":"每层搬运 5 ms、计算 3 ms。流水线进入稳态后，计算流在相邻两层间要等多久？","hint":"当前层计算的 3 ms 能覆盖下一层 5 ms 搬运中的多少？","choices":[{"label":"2 ms","feedback":"下一层搬运比当前层计算多需 5 − 3 = 2 ms，因此计算流等待 2 ms。"},{"label":"5 ms","feedback":"当前层的 3 ms 计算可以与下一层搬运重叠，不能把 5 ms 全算作等待。"},{"label":"0 ms","feedback":"计算在下一层搬运完成前结束，还需等待剩余的 2 ms。"}],"answer":0},{"prompt":"4 层各搬 3 ms、算 5 ms，哪一项改动能保证在这个理想模型下进一步缩短总时长？","hint":"哪种改动能缩短首层搬运或占主导的计算路径？","choices":[{"label":"保持耗时，仅改变缓冲区编号","feedback":"编号变化不改变依赖关系或各阶段耗时，无法缩短总时长。"},{"label":"给搬运增加第三个缓冲区","feedback":"在此理想模型下，额外缓冲区不能缩短首层搬运或计算关键路径。"},{"label":"每层计算降到 4 ms","feedback":"计算仍慢于搬运，总时长降为 3 + 4 × 4 = 19 ms。"}],"answer":2}]}
+</script>
+<script>
+(() => {
+  let data;
+  try { data = JSON.parse(document.getElementById('lesson-data').textContent); } catch { document.getElementById('error').hidden = false; return; }
+  const valid = typeof data.title === 'string' && Array.isArray(data.cards) && data.cards.length > 0 && data.cards.every(card => typeof card.prompt === 'string' && typeof card.hint === 'string' && Array.isArray(card.choices) && card.choices.length === 3 && card.choices.every(choice => typeof choice.label === 'string' && typeof choice.feedback === 'string') && Number.isInteger(card.answer) && card.answer >= 0 && card.answer < card.choices.length);
+  if (!valid) { document.getElementById('error').hidden = false; return; }
+  const get = id => document.getElementById(id);
+  get('title').textContent = data.title;
+  document.title = data.title;
+  let firstAnswers = Array(data.cards.length).fill(null);
+  let queue = data.cards.map((_, index) => index);
+  let position = 0;
+  let roundWrong = [];
+  let retrying = false;
+  const make = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
+  function render(focus = false) {
+    const index = queue[position];
+    const card = data.cards[index];
+    get('question').hidden = false;
+    get('complete').hidden = true;
+    get('progress-label').textContent = retrying ? '错题重练' : '首次作答';
+    get('progress-count').textContent = `第 ${position + 1} / ${queue.length} 题 · 原题 ${index + 1}`;
+    get('progress').setAttribute('aria-valuemax', queue.length);
+    get('progress').setAttribute('aria-valuenow', position);
+    get('progress-fill').style.width = `${position / queue.length * 100}%`;
+    get('prompt').textContent = card.prompt;
+    get('hint').textContent = card.hint;
+    get('hint').hidden = true;
+    get('hint-button').textContent = '查看提示';
+    get('hint-button').setAttribute('aria-expanded', 'false');
+    get('feedback').hidden = true;
+    get('feedback').replaceChildren();
+    get('next').hidden = true;
+    get('choices').replaceChildren();
+    card.choices.forEach((choice, choiceIndex) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'choice';
+      const letter = make('span', String.fromCharCode(65 + choiceIndex));
+      letter.className = 'letter';
+      button.append(letter, make('span', choice.label));
+      button.addEventListener('click', () => {
+        const correct = choiceIndex === card.answer;
+        if (!retrying) firstAnswers[index] = correct;
+        if (!correct) roundWrong.push(index);
+        for (const item of get('choices').children) item.disabled = true;
+        button.classList.add('chosen');
+        button.setAttribute('aria-pressed', 'true');
+        const status = make('strong', correct ? '回答正确' : '回答有误');
+        const explanation = make('p', choice.feedback);
+        const answer = make('p', `正确答案为 ${String.fromCharCode(65 + card.answer)}. ${card.choices[card.answer].label}`);
+        get('feedback').append(status, explanation, answer);
+        get('feedback').hidden = false;
+        get('next').textContent = position + 1 === queue.length ? '查看本轮结果' : '下一题';
+        get('next').hidden = false;
+      });
+      get('choices').append(button);
+    });
+    if (focus) get('prompt').focus();
+  }
+  function complete() {
+    get('question').hidden = true;
+    get('complete').hidden = false;
+    get('progress').setAttribute('aria-valuenow', queue.length);
+    get('progress-fill').style.width = '100%';
+    get('progress-count').textContent = `${queue.length} / ${queue.length} 题已完成`;
+    get('result').textContent = `首答共答对 ${firstAnswers.filter(Boolean).length} / ${data.cards.length} 题。`;
+    get('retry-result').textContent = roundWrong.length ? `本轮有 ${roundWrong.length} 题答错，可只重练这些题。` : '本轮全部答对。';
+    get('retry').hidden = roundWrong.length === 0;
+    get('complete-title').focus();
+  }
+  get('hint-button').addEventListener('click', () => {
+    const expanded = get('hint-button').getAttribute('aria-expanded') === 'true';
+    get('hint').hidden = expanded;
+    get('hint-button').setAttribute('aria-expanded', String(!expanded));
+    get('hint-button').textContent = expanded ? '查看提示' : '收起提示';
+  });
+  get('next').addEventListener('click', () => { position++; if (position === queue.length) complete(); else render(true); });
+  get('retry').addEventListener('click', () => { queue = roundWrong.slice(); roundWrong = []; position = 0; retrying = true; render(true); });
+  get('restart').addEventListener('click', () => { firstAnswers = Array(data.cards.length).fill(null); queue = data.cards.map((_, index) => index); roundWrong = []; position = 0; retrying = false; render(true); });
+  render();
+  get('app').hidden = false;
+})();
+</script>
+</body>
+</html>

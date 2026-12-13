@@ -41,7 +41,7 @@ def install_skill_dir(source, target, use_copy=False):
     for fname in ("SKILL.md", "README.md"):
         if (source / fname).exists():
             shutil.copy2(source / fname, target / fname)
-    for name in ("agents", "scripts", "references"):
+    for name in ("agents", "scripts", "references", "assets"):
         shutil.copytree(
             source / name,
             target / name,
