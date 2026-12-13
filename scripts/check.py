@@ -343,27 +343,28 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         self.assertIn('A["输入"] --> B["输出 & 校验"]', (self.root / "_mmd_0.mmd").read_text(encoding="utf-8"))
         self.assertIn("X --> Y", (self.root / "_mmd_1.mmd").read_text(encoding="utf-8"))
 
-    def test_protected_resource_fuse_aborts_before_overwriting_native_whiteboard(self):
+    def test_write_section_aborts_before_replacing_protected_resources(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": {"title": "架构", "path": "架构.md", "obj": "obj1", "type": "docx"}}
-        m.cli = MagicMock(
-            return_value={
-                "document": {
-                    "revision_id": 5,
-                    "content": (
-                        '<title id="t">架构</title><h1 id="h1">设计</h1>'
-                        '<whiteboard id="w1" token="native123"></whiteboard>'
-                    ),
-                }
-            }
-        )
+        m.manifest["nodes"] = {"tok1": _node("架构", obj="obj1")}
+        m.pull = MagicMock()
         payload = self.root / "sec.xml"
         payload.write_text("<h1>设计</h1><p>新内容</p>", encoding="utf-8")
-        with self.assertRaises(SystemExit) as ctx:
-            m.write_section("架构", payload, heading="设计")
-        self.assertIn("原生画板", str(ctx.exception))
-        # Ensure docs +update was NEVER called
-        self.assertEqual(m.cli.call_count, 1)
+        for resource, label in (
+            ('<whiteboard id="w1" token="native123"/>', "原生画板"),
+            ('<p id="p1"><source token="attachment" name="doc.pdf"/></p>', "附件"),
+            ('<sheet id="s1" sheet-id="sheet1" token="book1"/>', "<sheet>"),
+            ('<bitable id="b1" token="base1"/>', "<bitable>"),
+            ('<base_ref id="b2" token="base1"/>', "<base_ref>"),
+            ('<html5-block data-ref="html5_1"/>', r"<html5-block>\(html5_1\)"),
+            ('<synced_reference id="r1" src-token="doc1" src-block-id="block1"/>', "<synced_reference>"),
+            ('<synced_source id="s2"><p id="p2">同步内容</p></synced_source>', "<synced_source>"),
+        ):
+            with self.subTest(resource=label):
+                doc_xml = '<title id="t">架构</title><h1 id="h1">设计</h1>' + resource + '<h1 id="h2">其他</h1>'
+                m.cli = MagicMock(return_value={"document": {"revision_id": 5, "content": doc_xml}})
+                with self.assertRaisesRegex(SystemExit, f"{label}.*精确局部编辑"):
+                    m.write_section("架构", payload, heading="设计")
+                self.assertEqual(m.cli.call_count, 1)
 
     def test_concurrent_manifest_save_and_partial_pull_consistency(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
@@ -478,6 +479,19 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
             fn(*args, **kw, force_latest=True)
             self.assertEqual(m.cli.call_count, 2)
 
+    def test_upsert_table_row_aborts_before_rebuilding_table_with_resources(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        m.manifest["nodes"] = {"tok1": _node("索引", obj="obj1")}
+        m.pull = MagicMock()
+        doc_xml = (
+            '<title id="t">索引</title><table id="tbl1"><tbody><tr><td><p>现有行</p></td>'
+            '<td><sheet id="sheet1" token="book1" sheet-id="s1"/></td></tr></tbody></table>'
+        )
+        m.cli = MagicMock(return_value={"document": {"revision_id": 7, "content": doc_xml}})
+        with self.assertRaisesRegex(SystemExit, "<sheet>.*精确局部编辑"):
+            m.upsert_table_row("索引", "新行", ["新行", "内容"])
+        self.assertEqual(m.cli.call_count, 1)
+
     def test_upsert_table_row_updates_and_appends_preserving_colgroup(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": {"title": "索引", "path": "索引.md", "obj": "obj1", "type": "docx"}}
@@ -487,7 +501,9 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
             '<thead><tr><th background-color="light-gray"><p id="p0">项目</p></th>'
             '<th background-color="light-gray"><p id="p1">状态</p></th></tr></thead>'
             '<tbody><tr><td vertical-align="top"><p id="p2">TorchOmni</p></td>'
-            '<td vertical-align="top"><p id="p3">旧状态</p></td></tr></tbody></table>'
+            '<td vertical-align="top"><p id="p3">旧状态</p></td></tr>'
+            '<tr><td><p id="p4"><a href="https://feishu.cn/sheets/x">参考表格</a></p></td>'
+            '<td><whiteboard type="mermaid">graph TD\n  X --&gt; Y</whiteboard></td></tr></tbody></table>'
         )
         calls = []
 
@@ -510,13 +526,16 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         self.assertIn('<col width="180"', written_xml)
         self.assertIn('vertical-align="top"', written_xml)
         self.assertIn("<b>已更新</b>", written_xml)
+        self.assertIn('<a href="https://feishu.cn/sheets/x">参考表格</a>', written_xml)
+        self.assertIn('<whiteboard type="mermaid">graph TD\n  X --&gt; Y</whiteboard>', written_xml)
 
     def test_write_section_resolves_trailing_list_item_sibling_id(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": {"title": "协议", "path": "协议.md", "obj": "obj1", "type": "docx"}}
         doc_xml = (
             '<title id="t">协议</title>'
-            '<h1 id="h1">第一部分</h1><ol><li id="li1">条目一</li><li id="li2">条目二</li></ol>'
+            '<h1 id="h1">第一部分</h1><whiteboard type="mermaid" id="w1">graph TD\n  X --&gt; Y</whiteboard>'
+            '<ol><li id="li1">条目一</li><li id="li2">条目二</li></ol>'
             '<h1 id="h2">第二部分</h1><p id="p2">末尾</p>'
         )
         captured = []

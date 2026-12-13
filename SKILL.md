@@ -30,6 +30,7 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 | git commit | `Agent 记忆/个人偏好档案.md` 的 Git 提交章节 |
 | 环境或 GPU 工作 | `Agent 记忆/个人偏好档案.md` 环境章节 + `开发机与运行环境/` 对应档案 |
 | 文档与论文写作 | `Agent 记忆/写作规范.md`；结构骨架读 `任务交付与文档组织.md`；论文追加 `论文写作规范.md` |
+| 实验对比、图表、看板、文档内预览与交互 | 先读 [图表绘制与交互表达](references/visualization.md)，再按需读 Wiki《图表绘制与交互表达规范》及项目指标定义。数据计算优先 Sheets，关系图优先 Mermaid，正文注明联动或快照。 |
 | 多 Agent 分工与跨平台桥接 | `Agent 记忆/模型能力与任务分配.md` 与 [Agent 协作](references/agent-collaboration.md)；显式跨平台点名时配合 `agent-bridge`（知识库 `agent-bridge.md`） |
 | 维护 feishu-memory 技能 | `记忆系统/建设指南.md` 的技能维护与发布章节 |
 | 项目接续、学习或排障 | 目标根目录的二级概述页 → 相关子页面章节，或 `Debug 记录/` |
@@ -40,9 +41,10 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 仅在完整任务结束或用户要求整理时写入飞书，探索过程留在本地。正文直接呈现当前有效事实与结论，不写入完整 32/64 位哈希、字节数或操作过程流水账，代码溯源使用 7 位短 commit 链接。
 
-1. **单步富 XML 写回（推荐）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动完成基准 `revision_id` 校验、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生画板/附件熔断保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`，完整保留原表 `<colgroup>` 列宽与单元格属性。两命令默认比对本地缓存基准版本，支持 `--revision-id REV` 指定预期远端基准或 `--force-latest` 直接基于远端最新版本写入。
+1. **单步富 XML 写回（推荐）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动完成基准 `revision_id` 校验、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生资源保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`，完整保留原表 `<colgroup>` 列宽与单元格属性。两命令默认比对本地缓存基准版本，支持 `--revision-id REV` 指定预期远端基准或 `--force-latest` 直接基于远端最新版本写入。
 2. **细粒度块操作**：需要插入锚点、行内替换或处理无 ID 列表分段时，按 [读写操作](references/operations.md) 使用 `mirror.py locate` 与 `lark-cli docs +update` 局部写回。有索引表或状态表的页面必须直接增改表格行，禁止表外追加；日常更新允许直接重写、合并同主题章节并清理过期内容。流程图、依赖图、时序图与简明架构图默认优先使用 `<whiteboard type="mermaid">`。
 3. **回读与索引联动**：写入后检查 `warnings` 并回读核对内容、表格与图示（使用原生 `docs +update` 时手动执行 `mirror.py pull --doc <页面>` 刷新单页缓存）；同步更新所属目录的二级索引页（仅当目录树增减时更新一级索引页）。改坏时用 `+history-list` 与 `+history-revert` 回滚。
+4. **数据与交互块**：嵌入的电子表格、Base、HTML 和同步块有独立内容或引用。按块与对象 ID 定位，局部更新并验收。写章节或重建索引表遇到受保护资源会中止，改用精确块操作。普通链接、复制表、跨表引用和交互快照的更新方式见 [图表规范](references/visualization.md#文档内预览)。
 
 ## 写入范围与确认红线
 

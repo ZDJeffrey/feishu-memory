@@ -27,6 +27,7 @@ CONFIG = Path(os.environ.get("FEISHU_MEMORY_CONFIG", Path.home() / ".config/feis
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HEADING = re.compile(r"h([1-9])$")
 MERMAID_WB_RE = re.compile(r'<whiteboard\s+type="mermaid"\s*>([\s\S]*?)</whiteboard>')
+NATIVE_RESOURCE_TAGS = {"sheet", "bitable", "base_ref", "html5-block", "synced_reference", "synced_source"}
 VER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 MIN_LARK_CLI = (1, 0, 100)
 GIT_CHECK_TTL = 86400
@@ -320,7 +321,19 @@ def find_protected_resources(blocks):
                 protected.append(f"原生画板(id={el.get('id')}, token={el.get('token')})")
             elif el.tag == "source":
                 protected.append(f"附件(id={el.get('id')}, token={el.get('token') or el.get('name')})")
+            elif el.tag in NATIVE_RESOURCE_TAGS:
+                ref = el.get("id") or el.get("data-ref") or el.get("token") or el.get("src-block-id")
+                protected.append(f"<{el.tag}>({ref})" if ref else f"<{el.tag}>")
     return protected
+
+
+def _ensure_no_protected_resources(blocks):
+    protected = find_protected_resources(blocks)
+    if protected:
+        sys.exit(
+            f"中止：替换范围内包含受保护资源 {', '.join(protected)}。"
+            "请用 docs +fetch --detail full 定位要改的块，按 block ID 使用 docs +update 精确局部编辑，避开受保护资源。"
+        )
 
 
 BARE_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
@@ -637,15 +650,14 @@ class Mirror:
         """Atomically replace a section (or full doc) using rich DocxXML with auto-extracted Mermaid files."""
         token, entry = self._resolve_single_page(page)
         raw_xml = Path(xml_file).read_text(encoding="utf-8").strip()
-        doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "with-ids")["document"]
+        doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "full")["document"]
         rev = doc["revision_id"]
         self._check_revision(token, entry, rev, expected_rev, force_latest)
         root_children = list(ET.fromstring(f"<root>{doc['content']}</root>"))
         blocks = root_children[1:]
 
         if replace_all:
-            target_blocks = blocks
-            range_args = ["--start-block-id", "0", "--end-block-id", "-1"]
+            target_blocks = root_children
         else:
             idx = next(
                 (i for i, b in enumerate(blocks) if HEADING.match(b.tag) and heading in "".join(b.itertext())),
@@ -656,6 +668,13 @@ class Mirror:
             level = int(HEADING.match(blocks[idx].tag)[1])
             end = find_section_end(blocks, idx, level)
             target_blocks = blocks[idx:end]
+
+        if not allow_resource_drop:
+            _ensure_no_protected_resources(target_blocks)
+
+        if replace_all:
+            range_args = ["--start-block-id", "0", "--end-block-id", "-1"]
+        else:
             start_id = target_blocks[0].get("id")
             if len(target_blocks) == 1:
                 range_args = ["--block-id", start_id]
@@ -667,13 +686,6 @@ class Mirror:
                     print_segments(target_blocks, False)
                     sys.exit("中止：目标章节末尾块缺少 block ID，请按上述分段 ID 调用 docs +update。")
                 range_args = ["--start-block-id", start_id, "--end-block-id", end_id]
-
-        if not allow_resource_drop:
-            protected = find_protected_resources(target_blocks)
-            if protected:
-                sys.exit(
-                    f"中止：替换范围内包含受保护资源 {', '.join(protected)}，请缩小范围或用 block_move_after 移出。"
-                )
 
         with tempfile.TemporaryDirectory(prefix="feishu-sec-") as td:
             prepared_xml = prepare_mermaid_files(raw_xml, td)
@@ -719,6 +731,7 @@ class Mirror:
         table = next((b for b in search_slice if b.tag == "table"), None)
         if table is None:
             sys.exit("目标范围内未找到 <table>。")
+        _ensure_no_protected_resources([table])
         table_id = table.get("id")
         if not table_id:
             sys.exit("目标 <table> 缺少 block ID。")
@@ -898,7 +911,7 @@ def main():
     group.add_argument("--heading", help="Target heading text to replace.")
     group.add_argument("--all", action="store_true", help="Replace entire document (must start with <title>).")
     ws.add_argument(
-        "--allow-resource-drop", action="store_true", help="Allow overwriting native whiteboards or attachments."
+        "--allow-resource-drop", action="store_true", help="Allow replacing content containing protected resources."
     )
 
     ut = sub.add_parser("upsert-table-row", help="Update or append a row in a Feishu DocxXML table preserving styles.")

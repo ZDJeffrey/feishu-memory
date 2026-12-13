@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="固定 99% SAR 下，按目标请求率比较各场景的已测临界值。">
+<title>目标请求率与实测上限</title>
+<style>
+* { box-sizing: border-box; }
+:root { color-scheme: light dark; --bg:#f6faf8; --ink:#173630; --sub:#4e6b64; --line:#d1e2dc; --track:#e2eeea; --base:#80aa9e; --candidate:#08796c; --accent:#075d55; }
+@media (prefers-color-scheme:dark) { :root { --bg:#132b27; --ink:#e8f4ef; --sub:#afc9bf; --line:#3a5850; --track:#2b463e; --base:#8bb9a9; --candidate:#61d4ba; --accent:#a0e6d4; } }
+body { margin:0; background:transparent; color:var(--ink); font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+main { width:100%; max-width:100%; padding:24px clamp(16px,3.5vw,30px); border:1px solid var(--line); border-radius:14px; background:var(--bg); }
+header { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+h1 { margin:0; font-size:clamp(19px,3vw,23px); line-height:1.35; } .subtitle,.hint { color:var(--sub); font-size:12px; }
+.control { margin:24px 0 18px; } .control-top { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+label { font-size:13px; font-weight:700; } output { font-size:21px; font-weight:750; font-variant-numeric:tabular-nums; }
+.slider-line { display:flex; align-items:center; gap:16px; margin-top:10px; } input[type=range] { flex:1; min-width:0; accent-color:var(--candidate); cursor:pointer; } button { border:1px solid var(--line); border-radius:7px; background:transparent; color:var(--ink); padding:7px 12px; cursor:pointer; font:inherit; font-size:12px; font-weight:650; } button:hover { border-color:var(--candidate); } :focus-visible { outline:3px solid var(--candidate); outline-offset:3px; }
+.summary { display:flex; gap:8px 20px; flex-wrap:wrap; padding:14px 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); font-size:13px; } .summary-title { font-weight:700; } .summary strong { font-variant-numeric:tabular-nums; }
+.legend { display:flex; gap:8px 18px; flex-wrap:wrap; margin:19px 0 12px; color:var(--sub); font-size:12px; } .legend span { display:flex; align-items:center; gap:6px; } .swatch { width:18px; height:7px; border-radius:6px; background:var(--base); } .swatch.candidate { background:var(--candidate); } .marker { height:14px; border-left:2px dashed var(--ink); }
+.axis { margin-right:46px; display:flex; justify-content:space-between; color:var(--sub); font-size:11px; font-variant-numeric:tabular-nums; } .rows { margin-top:8px; }
+.row { padding:14px 0; border-top:1px solid var(--line); } .row-head { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:9px; font-size:13px; } .row-head strong { font-size:14px; } .delta { color:var(--sub); font-variant-numeric:tabular-nums; }
+.plot { margin-right:46px; position:relative; display:grid; gap:7px; padding:2px 0; } .target-line { position:absolute; top:0; bottom:0; left:var(--target); border-left:2px dashed var(--ink); z-index:1; pointer-events:none; } .track { height:18px; position:relative; background:var(--track); border-radius:4px; } .bar { height:100%; min-width:0; border-radius:4px; background:var(--base); } .bar.candidate { background:var(--candidate); } .bar-value { position:absolute; top:0; right:-46px; width:40px; text-align:right; color:var(--ink); font-size:11px; line-height:18px; font-weight:700; font-variant-numeric:tabular-nums; }
+.note { margin:16px 0 0; color:var(--sub); font-size:12px; line-height:1.65; } .error { color:var(--ink); font-weight:600; }
+@media(max-width:380px) { main { padding:19px 15px; } .summary { gap:8px 12px; } }
+</style>
+</head>
+<body>
+<main>
+<header><h1>目标请求率与实测上限</h1><span class="subtitle">固定 99% SAR</span></header>
+<noscript><p class="error">此图需要启用 JavaScript。请阅读正文和明细了解数据。</p></noscript>
+<div id="app" hidden>
+<div class="control"><div class="control-top"><label for="target">目标请求率</label><output id="target-value" for="target"></output></div><div class="slider-line"><input id="target" type="range" min="1" step="1"><button id="reset" type="button">复位</button></div></div>
+<div class="summary" aria-live="polite"><span class="summary-title">覆盖目标的场景</span><span>较优基线 <strong id="base-count"></strong></span><span>待测方案 <strong id="candidate-count"></strong></span></div>
+<div class="legend" aria-label="图例"><span><i class="swatch" aria-hidden="true"></i>较优基线</span><span><i class="swatch candidate" aria-hidden="true"></i>待测方案</span><span><i class="marker" aria-hidden="true"></i>目标 RPM</span></div>
+<div class="axis"><span>0</span><span id="axis-max"></span></div><div id="rows" class="rows"></div>
+</div>
+<p id="error" class="error" hidden>数据无法显示，请阅读正文和明细。</p>
+<p class="note">按各场景实测上限逐行比较，不代表联合容量。覆盖条件为临界值 ≥ 目标。</p>
+</main>
+<script id="capacity-data" type="application/json">{"target":100,"rows":[["场景 A",120,160],["场景 B",80,105],["场景 C",105,150],["场景 D",60,75]]}</script>
+<script>
+(() => {
+  const data = JSON.parse(document.getElementById('capacity-data').textContent);
+  const valid = Number.isInteger(data.target) && data.target >= 1 && Array.isArray(data.rows) && data.rows.length > 0 && data.rows.every(row => Array.isArray(row) && row.length === 3 && typeof row[0] === 'string' && row[0].length > 0 && row.slice(1).every(value => Number.isFinite(value) && value >= 0));
+  if (!valid) { document.getElementById('error').hidden = false; return; }
+  const max = Math.max(10, Math.ceil(Math.max(data.target, ...data.rows.flatMap(row => row.slice(1))) / 10) * 10);
+  const initial = data.target;
+  const slider = document.getElementById('target');
+  const rows = document.getElementById('rows');
+  slider.max = max;
+  slider.value = initial;
+  document.getElementById('axis-max').textContent = `${max} RPM`;
+  const element = (tag, className, text) => {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const entries = data.rows.map(([name, base, candidate]) => {
+    const row = element('section', 'row');
+    const head = element('div', 'row-head');
+    const title = element('strong', '', name);
+    const delta = element('span', 'delta');
+    head.append(title, delta);
+    const plot = element('div', 'plot');
+    const line = element('span', 'target-line');
+    line.setAttribute('aria-hidden', 'true');
+    plot.append(line);
+    for (const [label, value, kind] of [['较优基线', base, ''], ['待测方案', candidate, 'candidate']]) {
+      const track = element('div', 'track');
+      track.setAttribute('aria-label', `${label}：${value} RPM`);
+      const bar = element('div', `bar ${kind}`);
+      bar.style.width = `${value / max * 100}%`;
+      track.append(bar, element('span', 'bar-value', String(value)));
+      plot.append(track);
+    }
+    row.append(head, plot);
+    rows.append(row);
+    return { base, candidate, delta, plot };
+  });
+  function update() {
+    const target = Number(slider.value);
+    const output = document.getElementById('target-value');
+    output.textContent = `${target} RPM`;
+    document.getElementById('base-count').textContent = `${entries.filter(row => row.base >= target).length}/${entries.length}`;
+    document.getElementById('candidate-count').textContent = `${entries.filter(row => row.candidate >= target).length}/${entries.length}`;
+    entries.forEach(row => {
+      const difference = row.candidate - target;
+      const magnitude = Number(Math.abs(difference).toPrecision(12));
+      row.delta.textContent = `待测方案相对目标 ${difference < 0 ? '−' : difference > 0 ? '+' : ''}${magnitude} RPM · ${difference >= 0 ? '覆盖' : '未覆盖'}`;
+      row.plot.style.setProperty('--target', `${target / max * 100}%`);
+    });
+  }
+  slider.addEventListener('input', update);
+  document.getElementById('reset').addEventListener('click', () => { slider.value = initial; update(); });
+  update();
+  document.getElementById('app').hidden = false;
+})();
+</script>
+</body>
+</html>
