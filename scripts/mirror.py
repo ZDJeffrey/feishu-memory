@@ -3,8 +3,10 @@
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
+import platform as py_platform
 import re
 import subprocess
 import sys
@@ -13,7 +15,8 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from html import escape as xml_escape
 from html import unescape as xml_unescape
 from pathlib import Path
 from urllib.parse import urlparse
@@ -33,6 +36,55 @@ MIN_LARK_CLI = (1, 0, 100)
 GIT_CHECK_TTL = 86400
 CLI_NOTICE_TTL = 7 * 86400
 CORE_PREFIXES = ("知识与协作入口.md", "知识与协作入口/核心协作准则", "知识与协作入口/Agent 记忆/")
+TZ_UTC8 = timezone(timedelta(hours=8))
+DISCLAIMER_RE = re.compile(
+    r"不代表|不能据此|不等同于|不构成|不是最优值|不是最低|不能外推|不能单独归因|"
+    r"仅用于筛选|尚不能断言|简化伪代码|省略了?错误处理|本轮未验证"
+)
+QUIZ_RE = re.compile(r"想一想为什么|先猜一猜|试着预测|不妨想一想")
+FRAGMENT_COLON_RE = re.compile(r"^(?:可能有|主要有|原因有|包括)[^。]{0,8}[:：]$")
+INDEX_HEADER_RE = re.compile(r"页面|子页|目录|按任务查找|内容摘要|当前状态|主题")
+SKIP_PROSE_TAGS = frozenset({"pre", "code", "whiteboard", "latex"})
+BLOCK_BREAK_TAGS = frozenset({"p", "li", "td", "th", "blockquote", "callout", *(f"h{i}" for i in range(1, 10))})
+BLOAT_EXEMPT_SUFFIXES = ("部署配置快照.md", "技术写作学习指南.md")
+ARCHIVE_DIR_MARKERS = ("历史归档/", "论文/每日导读/2026-11/")
+MERMAID_RAW_RE = re.compile(r'<whiteboard\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)(?<!/)>([\s\S]*?)</whiteboard>')
+MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+MD_TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-+:?\s*\|)+\s*$")
+MD_NON_PARA_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|>|(?:---+|\*\*\*+|___+)\s*$)")
+MD_HTML_BLOCK_RE = re.compile(r"^\s*</?(?:callout|whiteboard|pre|table|ul|ol|hr|title|latex)\b", re.IGNORECASE)
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+MD_BOLD_RE = re.compile(r"\*\*.+?\*\*|<b>.+?</b>")
+XML_INLINE_TAG_RE = re.compile(r"<[^>]+>")
+XML_SKIP_OPEN_RE = re.compile(r"^\s*<(pre|whiteboard|latex)\b", re.IGNORECASE)
+CALLOUT_OPEN_RE = re.compile(r"^\s*<callout\b", re.IGNORECASE)
+CALLOUT_CLOSE_RE = re.compile(r"^\s*</callout>", re.IGNORECASE)
+HTML_LINK_RE = re.compile(r"<a\b", re.IGNORECASE)
+BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+INLINE_CODE_RE = re.compile(r"(`+)([^`]|[^`].*?[^`])\1")
+XML_SKIP_BLOCK_RE = re.compile(r"<(pre|whiteboard|latex|code)\b[^>]*>[\s\S]*?</\1>", re.IGNORECASE)
+SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"cli_[a-z0-9]{12,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(
+        r"(?i)(api[_-]?key|app[_-]?secret|secret|token|password|authorization)"
+        r"\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}['\"]?"
+    ),
+)
+AGY_NOISE_RE = re.compile(
+    r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>[\s\S]*?</\1>",
+    re.IGNORECASE,
+)
+AGY_REQUEST_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>", re.IGNORECASE)
+CODEX_INJECT_RE = re.compile(
+    r"(?:^|\n)# AGENTS\.md instructions\s*<INSTRUCTIONS>[\s\S]*?</INSTRUCTIONS>"
+    r"|<(environment_context|INSTRUCTIONS|skill|user_instructions|permissions instructions|turn_aborted)>"
+    r"[\s\S]*?</\1>",
+    re.IGNORECASE,
+)
+SESSION_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})__([A-Za-z0-9_-]+)__(.+)\.md$")
 
 
 def parse_ver(text):
@@ -353,8 +405,752 @@ def parse_cell_elements(cell_str):
     return [p]
 
 
+def _sentence_snippet(text, start, end):
+    left = max((text.rfind(sep, 0, start) for sep in "。！？\n"), default=-1)
+    right_candidates = [idx for sep in "。！？\n" if (idx := text.find(sep, end)) != -1]
+    right = min(right_candidates) + 1 if right_candidates else len(text)
+    snippet = " ".join(text[left + 1 : right].split())
+    return snippet[:100] + ("…" if len(snippet) > 100 else "")
+
+
+def _check_prose_rules(prose_text, page_path="", prefix=""):
+    issues = []
+    if not page_path.endswith("写作规范.md"):
+        for m in DISCLAIMER_RE.finditer(prose_text):
+            snippet = _sentence_snippet(prose_text, m.start(), m.end())
+            issues.append(
+                f"{prefix}[anti_disclaimer] 命中免责词「{m.group(0)}」（片段：{snippet}）"
+                " — 直接正面陈述已验证条件或待验收范围，删除免责尾句"
+            )
+    if "交互学习" not in page_path and not page_path.endswith("写作规范.md"):
+        for m in QUIZ_RE.finditer(prose_text):
+            snippet = _sentence_snippet(prose_text, m.start(), m.end())
+            issues.append(
+                f"{prefix}[anti_fragment_and_quiz] 命中课堂猜谜腔「{m.group(0)}」（片段：{snippet}）"
+                " — 直接给出机制结论，仅在交互学习页保留引导提问"
+            )
+    return issues
+
+
+def _check_block_rules(block_items, prefix=""):
+    issues = []
+    run = []
+
+    def flush_run():
+        if len(run) >= 4:
+            issues.append(
+                f"{prefix}[anti_text_wall] 连续 {len(run)} 段超过 110 字且均无粗体"
+                f"（首段：{run[0][:45]}…）— 请在段首直给结论并用 <b>…</b> 标出关键结论或核心指标"
+            )
+        run.clear()
+
+    for idx, (is_heading, is_para, text, has_bold) in enumerate(block_items):
+        if is_para and len(text) > 240 and not has_bold:
+            issues.append(
+                f"{prefix}[anti_text_wall] 单段 {len(text)} 字超过 240 字且无粗体"
+                f"（段首：{text[:45]}…）— 请在段首直给结论并用 <b>…</b> 标出关键结论或核心指标"
+            )
+        if is_para and len(text) > 110 and not has_bold:
+            run.append(text)
+        else:
+            flush_run()
+        if is_heading and idx + 1 < len(block_items) and block_items[idx + 1][1]:
+            compact = re.sub(r"\s+", "", block_items[idx + 1][2])
+            if (len(compact) <= 6 and compact.endswith("。")) or FRAGMENT_COLON_RE.match(compact):
+                issues.append(
+                    f"{prefix}[anti_fragment_and_quiz] 标题后紧跟断头残句「{compact}」"
+                    " — 请用完整主谓宾结论句直接承接标题"
+                )
+    flush_run()
+    return issues
+
+
+def _check_table_cells(header_cells, body_rows, table_idx, prefix=""):
+    issues = []
+    col_count = len(header_cells)
+    header_text = " ".join(header_cells)
+    is_index = 0 < col_count <= 3 and bool(INDEX_HEADER_RE.search(header_text))
+    char_limit = 190 if is_index else 320
+    br_limit = 2 if is_index else 4
+    kind = "索引表" if is_index else "技术表"
+    for r_idx, row in enumerate(body_rows, 1):
+        for c_idx, (cell_text, br_count, a_count) in enumerate(row, 1):
+            if len(cell_text) > char_limit:
+                issues.append(
+                    f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
+                    f"文本 {len(cell_text)} 字超过上限 {char_limit}（{cell_text[:35]}…）"
+                )
+            if br_count > br_limit:
+                issues.append(
+                    f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
+                    f"含 {br_count} 个 <br> 超过上限 {br_limit}"
+                )
+            if is_index and a_count > 4:
+                issues.append(
+                    f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
+                    f"含 {a_count} 个链接超过上限 4"
+                )
+    return issues
+
+
+def _sanitize_xml_for_parse(xml_text):
+    def repl(match):
+        attrs, body = match.group(1), match.group(2)
+        if "mermaid" not in attrs:
+            return match.group(0)
+        if "--&gt;" in body or "&lt;" in body or "&gt;" in body or "&amp;" in body:
+            body = xml_unescape(body)
+        return f"<whiteboard{attrs}>{xml_escape(body, quote=False)}</whiteboard>"
+
+    return MERMAID_RAW_RE.sub(repl, xml_text)
+
+
+def _parse_xml_blocks(xml_text):
+    safe = _sanitize_xml_for_parse(xml_text)
+    try:
+        return list(ET.fromstring(f"<root>{safe}</root>"))
+    except ET.ParseError as exc:
+        sys.exit(f"DocxXML 解析失败 ({exc})")
+
+
+def _extract_xml_prose(el):
+    if el.tag in SKIP_PROSE_TAGS:
+        return ""
+    parts = [el.text or ""]
+    for child in el:
+        parts.append(_extract_xml_prose(child))
+        parts.append(child.tail or "")
+    if el.tag in BLOCK_BREAK_TAGS:
+        parts.append("\n")
+    return "".join(parts)
+
+
+def _block_logical_lines(block):
+    if block.tag == "table":
+        return len(block.findall(".//tr"))
+    if block.tag in ("ul", "ol"):
+        return len(block.findall(".//li"))
+    if block.tag in ("pre", "whiteboard"):
+        text = "".join(block.itertext()).strip("\n")
+        return max(1, len(text.splitlines()))
+    return 1
+
+
+def find_xml_lint_issues(xml_text, page_path="", full_blocks_after=None):
+    """Collect all writing-gate violations for a DocxXML payload."""
+    parsed = _parse_xml_blocks(xml_text)
+    top_blocks = [b for b in parsed if b.tag != "title"]
+    prose = "\n".join(_extract_xml_prose(b) for b in top_blocks)
+    issues = _check_prose_rules(prose, page_path=page_path)
+
+    block_items = [
+        (bool(HEADING.match(b.tag)), b.tag == "p", "".join(b.itertext()).strip(), b.find(".//b") is not None)
+        for b in top_blocks
+    ]
+    issues.extend(_check_block_rules(block_items))
+
+    table_idx = 0
+    for block in top_blocks:
+        for table in block.iter("table"):
+            table_idx += 1
+            head_tr = table.find("./thead/tr")
+            if head_tr is None:
+                head_tr = next((tr for tr in table.findall(".//tr") if tr.find("th") is not None), None)
+            header_cells = (
+                ["".join(c.itertext()).strip() for c in head_tr if c.tag in ("th", "td")] if head_tr is not None else []
+            )
+            body_rows = []
+            for tr in table.findall("./tbody/tr"):
+                row = [
+                    ("".join(td.itertext()).strip(), sum(1 for _ in td.iter("br")), sum(1 for _ in td.iter("a")))
+                    for td in tr.findall("td")
+                ]
+                if row:
+                    body_rows.append(row)
+            issues.extend(_check_table_cells(header_cells, body_rows, table_idx))
+
+    if "历史归档/" not in page_path and not page_path.endswith(BLOAT_EXEMPT_SUFFIXES):
+        blocks_for_size = (
+            top_blocks if full_blocks_after is None else [b for b in full_blocks_after if b.tag != "title"]
+        )
+        logical_lines = sum(_block_logical_lines(b) for b in blocks_for_size)
+        if logical_lines > 420:
+            issues.append(
+                f"[anti_append_bloat] 文档逻辑行数 {logical_lines} 超过上限 420"
+                " — 单页规模超限：请破坏性合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页，禁止末尾追加流水账"
+            )
+    return issues
+
+
+def lint_xml_payload(xml_text, page_path="", full_blocks_after=None):
+    """Hard pre-write gate: abort with sys.exit when a DocxXML payload violates any writing rule."""
+    issues = find_xml_lint_issues(xml_text, page_path=page_path, full_blocks_after=full_blocks_after)
+    if issues:
+        sys.exit("DocxXML 写作门禁未通过，已中止写入：\n" + "\n".join(f"- {item}" for item in issues))
+
+
+def _md_plain_text(raw):
+    text = BR_TAG_RE.sub(" ", raw)
+    text = MD_LINK_RE.sub(r"\1", text)
+    text = XML_INLINE_TAG_RE.sub("", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    return " ".join(text.split())
+
+
+def _split_md_table_row(line):
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", s)]
+
+
+def _strip_md_code(raw):
+    return INLINE_CODE_RE.sub(" ", XML_SKIP_BLOCK_RE.sub(" ", raw))
+
+
+def find_markdown_lint_issues(md_text, page_path=""):
+    """Collect equivalent writing and scale violations for a cached Markdown file."""
+    body = strip_header(md_text)
+    prefix = f"{page_path}: " if page_path else ""
+    lines = body.splitlines()
+    prose_lines = []
+    top_blocks = []
+    table_issues = []
+    para_buf = []
+    table_idx = 0
+    logical_lines = 0
+
+    fence_char = None
+    fence_len = 0
+    xml_skip_tag = None
+    callout_depth = 0
+
+    def flush_para():
+        if not para_buf:
+            return
+        raw_para = " ".join(part.strip() for part in para_buf)
+        para_buf.clear()
+        has_bold = bool(MD_BOLD_RE.search(_strip_md_code(raw_para)))
+        plain = _md_plain_text(raw_para)
+        if plain:
+            top_blocks.append((False, True, plain, has_bold))
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("<title>") and stripped.endswith("</title>"):
+            i += 1
+            continue
+
+        fence_m = MD_FENCE_RE.match(line)
+        if fence_char is not None:
+            if stripped:
+                logical_lines += 1
+            if fence_m and fence_m.group(1)[0] == fence_char and len(fence_m.group(1)) >= fence_len:
+                if stripped == fence_m.group(1):
+                    logical_lines -= 1
+                fence_char = None
+                fence_len = 0
+            i += 1
+            continue
+
+        if fence_m:
+            flush_para()
+            top_blocks.append((False, False, "", False))
+            fence_char = fence_m.group(1)[0]
+            fence_len = len(fence_m.group(1))
+            i += 1
+            continue
+
+        if xml_skip_tag is not None:
+            if stripped:
+                logical_lines += 1
+            if f"</{xml_skip_tag}>" in stripped.lower():
+                xml_skip_tag = None
+            i += 1
+            continue
+
+        skip_open = XML_SKIP_OPEN_RE.match(line)
+        if skip_open:
+            flush_para()
+            top_blocks.append((False, False, "", False))
+            if stripped:
+                logical_lines += 1
+            tag = skip_open.group(1).lower()
+            if f"</{tag}>" not in line.lower() and not stripped.endswith("/>"):
+                xml_skip_tag = tag
+            i += 1
+            continue
+
+        if CALLOUT_OPEN_RE.match(line):
+            flush_para()
+            top_blocks.append((False, False, "", False))
+            callout_depth += 1
+            if stripped:
+                logical_lines += 1
+            i += 1
+            continue
+
+        if CALLOUT_CLOSE_RE.match(line):
+            callout_depth = max(0, callout_depth - 1)
+            if stripped:
+                logical_lines += 1
+            i += 1
+            continue
+
+        if stripped and not MD_TABLE_SEP_RE.match(stripped):
+            logical_lines += 1
+
+        prose_lines.append(_strip_md_code(line))
+
+        if callout_depth > 0:
+            i += 1
+            continue
+
+        if not stripped:
+            flush_para()
+            i += 1
+            continue
+
+        if (
+            stripped.startswith("|")
+            and stripped.endswith("|")
+            and i + 1 < len(lines)
+            and MD_TABLE_SEP_RE.match(lines[i + 1].strip())
+        ):
+            flush_para()
+            top_blocks.append((False, False, "", False))
+            table_idx += 1
+            header_cells = [_md_plain_text(c) for c in _split_md_table_row(line)]
+            i += 2
+            body_rows = []
+            while i < len(lines):
+                row_s = lines[i].strip()
+                if not (row_s.startswith("|") and row_s.endswith("|")):
+                    break
+                logical_lines += 1
+                prose_lines.append(_strip_md_code(lines[i]))
+                raw_cells = _split_md_table_row(lines[i])
+                row = [
+                    (
+                        _md_plain_text(cell),
+                        len(BR_TAG_RE.findall(cell)),
+                        len(MD_LINK_RE.findall(cell)) + len(HTML_LINK_RE.findall(cell)),
+                    )
+                    for cell in raw_cells
+                ]
+                if row:
+                    body_rows.append(row)
+                i += 1
+            table_issues.extend(_check_table_cells(header_cells, body_rows, table_idx, prefix=prefix))
+            continue
+
+        heading_m = MD_HEADING_RE.match(stripped)
+        if heading_m:
+            flush_para()
+            top_blocks.append((True, False, _md_plain_text(heading_m.group(2)), False))
+            i += 1
+            continue
+
+        if MD_NON_PARA_RE.match(line) or MD_HTML_BLOCK_RE.match(line):
+            flush_para()
+            top_blocks.append((False, False, "", False))
+            i += 1
+            continue
+
+        para_buf.append(line)
+        i += 1
+
+    flush_para()
+
+    issues = _check_prose_rules("\n".join(prose_lines), page_path=page_path, prefix=prefix)
+    issues.extend(table_issues)
+    issues.extend(_check_block_rules(top_blocks, prefix=prefix))
+
+    if "历史归档/" not in page_path and not page_path.endswith(BLOAT_EXEMPT_SUFFIXES) and logical_lines > 480:
+        issues.append(
+            f"{prefix}[anti_append_bloat] 文档逻辑非空行数 {logical_lines} 超过上限 480"
+            " — 单页规模超限：请破坏性合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页，禁止末尾追加流水账"
+        )
+    return issues
+
+
+def redact_secrets(text):
+    """Deterministically mask API keys, app secrets, bearer tokens, and auth credentials."""
+    for pattern in SECRET_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
+    return text
+
+
+def _parse_iso_to_utc8(raw_ts):
+    if raw_ts is None or raw_ts == "":
+        return None
+    try:
+        if isinstance(raw_ts, (int, float)):
+            return datetime.fromtimestamp(raw_ts, tz=TZ_UTC8)
+        s = str(raw_ts).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TZ_UTC8)
+    except ValueError:
+        return None
+
+
+def _clip_summary(text, limit=100):
+    compact = " ".join(str(text).split())
+    return compact[: limit - 3] + "..." if len(compact) > limit else compact
+
+
+def _summarize_tool_args(raw_args):
+    if raw_args is None:
+        return ""
+    obj = raw_args
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                obj = stripped
+        else:
+            return _clip_summary(stripped)
+    if isinstance(obj, dict):
+        priority = (
+            "CommandLine",
+            "command",
+            "cmd",
+            "Path",
+            "path",
+            "TargetFile",
+            "file_path",
+            "query",
+            "focus",
+            "Description",
+            "Prompt",
+            "Recipient",
+        )
+        val = next((obj[k] for k in priority if k in obj and obj[k] not in (None, "")), None)
+        if val is None and obj:
+            val = next(iter(obj.values()))
+        if isinstance(val, str):
+            s = val.strip()
+            if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+                try:
+                    val = json.loads(s)
+                except json.JSONDecodeError:
+                    pass
+        return _clip_summary(val if val is not None else "")
+    return _clip_summary(obj)
+
+
+def _extract_text_parts(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                parts.append(item.get("text") or "")
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _detect_platform(transcript_path):
+    text = str(transcript_path)
+    try:
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            head_lines = [line for _, line in zip(range(40), fh)]
+    except OSError as exc:
+        sys.exit(f"无法读取会话日志 {transcript_path}: {exc}")
+    for line in head_lines:
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        kind = rec.get("type")
+        if kind in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "CHECKPOINT"):
+            return "antigravity"
+        if kind in ("session_meta", "response_item", "event_msg"):
+            return "codex"
+        if kind in ("user", "assistant") and "message" in rec:
+            return "claude"
+    if ".gemini/antigravity" in text:
+        return "antigravity"
+    if ".codex" in text:
+        return "codex"
+    if ".claude" in text:
+        return "claude"
+    sys.exit(f"无法识别会话日志平台格式：{transcript_path}，请通过 --platform 显式指定。")
+
+
+def _codex_session_meta_id(path):
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(10):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") == "session_meta":
+                    pl = rec.get("payload") or {}
+                    return pl.get("session_id") or pl.get("id") or ""
+    except OSError:
+        return ""
+    return ""
+
+
+def locate_transcript(transcript_path=None, session_id=None, platform="auto"):
+    """Locate a transcript JSONL file and resolve its platform."""
+    if transcript_path is not None:
+        path = Path(transcript_path).expanduser()
+        if not path.is_file():
+            sys.exit(f"未找到会话日志：{path}")
+        plat = _detect_platform(path) if platform == "auto" else platform
+        return path, plat
+
+    home = Path.home()
+    candidates = []
+    if platform in ("auto", "antigravity"):
+        agy_root = home / ".gemini/antigravity/brain"
+        if agy_root.is_dir():
+            candidates.extend(("antigravity", p) for p in agy_root.glob("*/.system_generated/logs/transcript.jsonl"))
+    if platform in ("auto", "codex"):
+        for sub in (".codex/sessions", ".codex/archived_sessions"):
+            c_root = home / sub
+            if c_root.is_dir():
+                candidates.extend(("codex", p) for p in c_root.rglob("*.jsonl"))
+    if platform in ("auto", "claude"):
+        cl_root = home / ".claude/projects"
+        if cl_root.is_dir():
+            candidates.extend(("claude", p) for p in cl_root.rglob("*.jsonl"))
+
+    if session_id:
+        matched = []
+        for plat, p in candidates:
+            if plat == "antigravity":
+                if p.parents[2].name == session_id:
+                    matched.append((plat, p))
+            elif session_id in p.stem or (plat == "codex" and _codex_session_meta_id(p) == session_id):
+                matched.append((plat, p))
+        candidates = matched
+        if not candidates:
+            sys.exit(f"未找到指定会话日志：session_id={session_id}")
+
+    if not candidates:
+        sys.exit("未找到可用的本地会话日志。")
+    plat, chosen = max(candidates, key=lambda item: item[1].stat().st_mtime)
+    return chosen, plat
+
+
+def _clean_agy_user_text(raw):
+    req_m = AGY_REQUEST_RE.search(raw)
+    text = req_m.group(1) if req_m else raw
+    return AGY_NOISE_RE.sub("", text).strip()
+
+
+def _format_tool_call(name, raw_args):
+    summary = _summarize_tool_args(raw_args)
+    return f"`{name}`: {summary}" if summary else f"`{name}`"
+
+
+def _parse_agy_record(rec, turns, timestamps):
+    dt = _parse_iso_to_utc8(rec.get("created_at") or rec.get("timestamp"))
+    if dt:
+        timestamps.append(dt)
+    kind = rec.get("type")
+    if kind == "USER_INPUT":
+        text = _clean_agy_user_text(_extract_text_parts(rec.get("content", "")))
+        if text:
+            turns.append({"role": "user", "text": text, "tools": [], "ts": dt})
+    elif kind == "PLANNER_RESPONSE":
+        text = _extract_text_parts(rec.get("content", "")).strip()
+        tools = [
+            _format_tool_call(tc["name"], tc.get("args"))
+            for tc in rec.get("tool_calls") or []
+            if isinstance(tc, dict) and tc.get("name")
+        ]
+        if text or tools:
+            turns.append({"role": "assistant", "text": text, "tools": tools, "ts": dt})
+
+
+def _parse_codex_record(rec, turns, timestamps, detected_sid, cwd):
+    dt = _parse_iso_to_utc8(rec.get("timestamp"))
+    if dt:
+        timestamps.append(dt)
+    kind = rec.get("type")
+    pl = rec.get("payload") or {}
+    if kind == "session_meta":
+        detected_sid = detected_sid or pl.get("session_id") or pl.get("id") or ""
+        cwd = cwd or pl.get("cwd") or ""
+        meta_dt = _parse_iso_to_utc8(pl.get("timestamp"))
+        if meta_dt:
+            timestamps.append(meta_dt)
+    elif kind == "response_item":
+        ptype = pl.get("type")
+        if ptype == "message" and pl.get("role") in ("user", "assistant"):
+            role = pl["role"]
+            text = _extract_text_parts(pl.get("content"))
+            text = CODEX_INJECT_RE.sub("", text).strip() if role == "user" else text.strip()
+            if text:
+                turns.append({"role": role, "text": text, "tools": [], "ts": dt})
+        elif ptype in ("function_call", "custom_tool_call") and pl.get("name"):
+            raw_args = pl.get("arguments") if ptype == "function_call" else pl.get("input")
+            tool_line = _format_tool_call(pl["name"], raw_args)
+            if turns and turns[-1]["role"] == "assistant" and not turns[-1]["text"]:
+                turns[-1]["tools"].append(tool_line)
+            else:
+                turns.append({"role": "assistant", "text": "", "tools": [tool_line], "ts": dt})
+    return detected_sid, cwd
+
+
+def _parse_claude_record(rec, turns, timestamps, detected_sid, cwd):
+    dt = _parse_iso_to_utc8(rec.get("timestamp"))
+    if dt:
+        timestamps.append(dt)
+    detected_sid = detected_sid or rec.get("sessionId") or ""
+    cwd = cwd or rec.get("cwd") or ""
+    kind = rec.get("type")
+    if kind in ("user", "assistant"):
+        content = (rec.get("message") or {}).get("content")
+        text = _extract_text_parts(content).strip()
+        tools = (
+            [
+                _format_tool_call(b["name"], b.get("input"))
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name")
+            ]
+            if isinstance(content, list)
+            else []
+        )
+        if text or tools:
+            turns.append({"role": kind, "text": text, "tools": tools, "ts": dt})
+    return detected_sid, cwd
+
+
+def parse_transcript(path, platform, session_id_override=None):
+    """Parse Antigravity, Codex, or Claude JSONL logs into a normalized session summary."""
+    turns = []
+    timestamps = []
+    cwd = ""
+    detected_sid = ""
+    if platform == "antigravity" and path.parent.name == "logs" and path.parents[1].name == ".system_generated":
+        detected_sid = path.parents[2].name
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        sys.exit(f"读取会话日志失败 {path}: {exc}")
+
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if platform == "antigravity":
+            _parse_agy_record(rec, turns, timestamps)
+        elif platform == "codex":
+            detected_sid, cwd = _parse_codex_record(rec, turns, timestamps, detected_sid, cwd)
+        elif platform == "claude":
+            detected_sid, cwd = _parse_claude_record(rec, turns, timestamps, detected_sid, cwd)
+
+    fallback_dt = datetime.fromtimestamp(path.stat().st_mtime, tz=TZ_UTC8)
+    started_dt = min(timestamps) if timestamps else fallback_dt
+    ended_dt = max(timestamps) if timestamps else fallback_dt
+    sid = session_id_override or detected_sid or path.stem
+    safe_sid = re.sub(r'[\\/:*?"<>|\s]+', "_", sid).strip("._") or path.stem
+    return {
+        "session_id": safe_sid,
+        "platform": platform,
+        "cwd": cwd,
+        "started_at": started_dt,
+        "ended_at": ended_dt,
+        "turns": turns,
+    }
+
+
+def render_session_markdown(session, project=None):
+    """Redact credentials and render deterministic Markdown with YAML frontmatter."""
+    proj = (project or (Path(session["cwd"]).name if session["cwd"] else "") or "unknown").replace("\n", " ")
+    host = (py_platform.node().split(".")[0] or "unknown").replace("\n", " ")
+    started_iso = session["started_at"].isoformat(timespec="seconds")
+    ended_iso = session["ended_at"].isoformat(timespec="seconds")
+    date_str = session["started_at"].strftime("%Y-%m-%d")
+
+    body_lines = [f"# Session {session['session_id']}", ""]
+    user_turns = 0
+    for turn in session["turns"]:
+        ts_suffix = f" ({turn['ts'].strftime('%H:%M:%S')})" if turn["ts"] else ""
+        if turn["role"] == "user":
+            user_turns += 1
+            body_lines.append(f"## User{ts_suffix}")
+        else:
+            body_lines.append(f"## Assistant{ts_suffix}")
+        if turn["text"]:
+            body_lines.append("")
+            body_lines.append(redact_secrets(turn["text"]))
+        if turn["tools"]:
+            body_lines.append("")
+            for tool in turn["tools"]:
+                body_lines.append(f"- {redact_secrets(tool)}")
+        body_lines.append("")
+
+    body = "\n".join(body_lines).rstrip() + "\n"
+    sha256_12 = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+    meta = {
+        "session_id": session["session_id"],
+        "platform": session["platform"],
+        "project": proj,
+        "host": host,
+        "started_at": started_iso,
+        "ended_at": ended_iso,
+        "user_turns": user_turns,
+        "sha256_12": sha256_12,
+    }
+    frontmatter = "\n".join(["---", *(f"{k}: {v}" for k, v in meta.items()), "---", ""])
+    filename = f"{date_str}__{session['platform']}__{session['session_id']}.md"
+    meta["filename"] = filename
+    return filename, frontmatter + body, meta
+
+
+def _render_session_local(transcript=None, session_id=None, platform="auto", project=None, output=None):
+    path, plat = locate_transcript(transcript_path=transcript, session_id=session_id, platform=platform)
+    session = parse_transcript(path, plat, session_id_override=session_id)
+    filename, content, meta = render_session_markdown(session, project=project)
+    if output is not None:
+        out_path = Path(output)
+        atomic_write_text(out_path, content)
+        meta["output"] = str(out_path)
+    return filename, content, meta
+
+
+def _print_archive_dry_run(meta):
+    loc = f" -> {meta['output']}" if "output" in meta else ""
+    print(
+        f"dry-run: {meta['filename']}{loc} "
+        f"(platform={meta['platform']}, turns={meta['user_turns']}, sha256_12={meta['sha256_12']})"
+    )
+
+
 class Mirror:
     def __init__(self, config, root=None):
+        self.config = config
         self.space = config["wiki"]["space_id"]
         self.base = "{0.scheme}://{0.netloc}".format(urlparse(config["wiki"]["url"]))
         self.cli = Cli(config["profile"])
@@ -585,8 +1381,7 @@ class Mirror:
             parent.rmdir()
 
     def _resolve_single_page(self, page):
-        query = urlparse(page).path.rstrip("/").split("/")[-1] if "://" in page else page
-        matches = find(self.manifest["nodes"], query)
+        matches = find(self.manifest["nodes"], _doc_query(page))
         if len(matches) != 1:
             sys.exit(f"页面匹配 {len(matches)} 个：{page}")
         return matches[0]
@@ -687,6 +1482,11 @@ class Mirror:
                     sys.exit("中止：目标章节末尾块缺少 block ID，请按上述分段 ID 调用 docs +update。")
                 range_args = ["--start-block-id", start_id, "--end-block-id", end_id]
 
+        payload_blocks = _parse_xml_blocks(raw_xml)
+        payload_body = [b for b in payload_blocks if b.tag != "title"]
+        full_blocks_after = payload_body if replace_all else blocks[:idx] + payload_body + blocks[end:]
+        lint_xml_payload(raw_xml, page_path=entry["path"], full_blocks_after=full_blocks_after)
+
         with tempfile.TemporaryDirectory(prefix="feishu-sec-") as td:
             prepared_xml = prepare_mermaid_files(raw_xml, td)
             (Path(td) / "_payload.xml").write_text(prepared_xml, encoding="utf-8")
@@ -767,6 +1567,7 @@ class Mirror:
             tbody.append(new_tr)
 
         table_xml = ET.tostring(clone, encoding="unicode")
+        lint_xml_payload(table_xml, page_path=entry["path"])
         with tempfile.TemporaryDirectory(prefix="feishu-tbl-") as td:
             (Path(td) / "_table.xml").write_text(table_xml, encoding="utf-8")
             res = self.cli(
@@ -791,6 +1592,164 @@ class Mirror:
             f"表格{action}完成：{entry['path']} [{target_key}] (base rev {rev}, warnings={res.get('warnings') or []})"
         )
         self.pull(only=[token], summary=True)
+
+    def lint(self, only=(), scopes=(), include_archive=False):
+        entries = self.manifest["nodes"]
+        docs_dir = self.root / "docs"
+        if only:
+            wanted = {t for s in only for t, _ in find(entries, s)}
+            if not wanted:
+                sys.exit(f"未找到页面：{', '.join(only)}")
+            targets = [entries[t] for t in wanted if entries[t].get("type") == "docx"]
+        elif scopes:
+            targets = [
+                e
+                for e in entries.values()
+                if e.get("type") == "docx"
+                and matches_scope(e["path"], scopes)
+                and (include_archive or not any(marker in e["path"] for marker in ARCHIVE_DIR_MARKERS))
+            ]
+            if not targets:
+                sys.exit(f"未匹配范围：{', '.join(scopes)}")
+        else:
+            targets = [
+                e
+                for e in entries.values()
+                if e.get("type") == "docx"
+                and (include_archive or not any(marker in e["path"] for marker in ARCHIVE_DIR_MARKERS))
+            ]
+
+        targets = sorted(
+            (e for e in targets if (docs_dir / e["path"]).is_file()),
+            key=lambda e: e["path"],
+        )
+        all_issues = []
+        bad_pages = 0
+        for entry in targets:
+            text = (docs_dir / entry["path"]).read_text(encoding="utf-8")
+            page_issues = find_markdown_lint_issues(text, page_path=entry["path"])
+            if page_issues:
+                bad_pages += 1
+                all_issues.extend(page_issues)
+        for line in all_issues:
+            print(line)
+        if all_issues:
+            print(f"lint failed: {len(all_issues)} issues in {bad_pages}/{len(targets)} pages")
+            sys.exit(1)
+        print(f"lint clean ({len(targets)} pages)")
+
+    def _ensure_sessions_folder(self, create=True):
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else dict(self.config)
+        folder_token = (cfg.get("sessions") or {}).get("folder_token")
+        if folder_token:
+            return folder_token
+        root_list = self.cli("drive", "files", "list", "--params", json.dumps({"page_size": 100}))
+        match = next(
+            (
+                f
+                for f in root_list.get("files") or []
+                if f.get("name") == "Agent Sessions" and f.get("type") == "folder"
+            ),
+            None,
+        )
+        if match:
+            folder_token = match["token"]
+        elif create:
+            created = self.cli("drive", "+create-folder", "--name", "Agent Sessions")
+            folder_token = created.get("token") or created["folder_token"]
+        else:
+            return None
+        cfg["sessions"] = {"folder_token": folder_token}
+        self.config["sessions"] = {"folder_token": folder_token}
+        atomic_write_text(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+        return folder_token
+
+    def _list_folder_files(self, folder_token):
+        files = []
+        page_token = None
+        while True:
+            params = {"folder_token": folder_token, "page_size": 200}
+            if page_token:
+                params["page_token"] = page_token
+            data = self.cli("drive", "files", "list", "--params", json.dumps(params))
+            files.extend(data.get("files") or [])
+            page_token = data.get("next_page_token")
+            if not data.get("has_more") or not page_token:
+                return files
+
+    def archive_session(
+        self,
+        transcript=None,
+        session_id=None,
+        platform="auto",
+        project=None,
+        dry_run=False,
+        output=None,
+    ):
+        filename, content, meta = _render_session_local(
+            transcript=transcript, session_id=session_id, platform=platform, project=project, output=output
+        )
+        if dry_run:
+            _print_archive_dry_run(meta)
+            return meta
+
+        folder_token = self._ensure_sessions_folder(create=True)
+        existing = next(
+            (
+                f
+                for f in self._list_folder_files(folder_token)
+                if (f.get("name") or "").endswith(f"__{meta['session_id']}.md")
+            ),
+            None,
+        )
+        with tempfile.TemporaryDirectory(prefix="feishu-sess-") as td:
+            tmp_file = Path(td) / filename
+            tmp_file.write_text(content, encoding="utf-8")
+            target_args = ("--file-token", existing["token"]) if existing else ("--folder-token", folder_token)
+            res = self.cli("drive", "+upload", "--file", str(tmp_file), *target_args, "--name", filename)
+            mode = "覆盖上传" if existing else "新建上传"
+        print(f"会话归档{mode}完成：{filename} (turns={meta['user_turns']}, sha256_12={meta['sha256_12']})")
+        return {**meta, "upload": res}
+
+    def list_sessions(self, since=None, until=None, as_json=False):
+        for flag, val in (("--since", since), ("--until", until)):
+            if val:
+                try:
+                    datetime.strptime(val, "%Y-%m-%d")
+                except ValueError:
+                    sys.exit(f"{flag} 日期格式无效（需 YYYY-MM-DD）：{val}")
+
+        folder_token = self._ensure_sessions_folder(create=False)
+        files = self._list_folder_files(folder_token) if folder_token else []
+        items = []
+        for f in files:
+            name = f.get("name") or ""
+            m = SESSION_FILE_RE.match(name)
+            if not m:
+                continue
+            date_str, plat, sid = m.groups()
+            if since and date_str < since:
+                continue
+            if until and date_str > until:
+                continue
+            items.append(
+                {
+                    "date": date_str,
+                    "platform": plat,
+                    "session_id": sid,
+                    "file_token": f["token"],
+                    "name": name,
+                }
+            )
+        items.sort(key=lambda item: (item["date"], item["name"]))
+        if as_json:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        elif not items:
+            print("no archived sessions")
+        else:
+            for item in items:
+                print(f"{item['date']}\t{item['platform']}\t{item['session_id']}\t{item['file_token']}\t{item['name']}")
+        return items
 
 
 def find_section_end(blocks, start_idx, level):
@@ -878,6 +1837,10 @@ def print_report(report, removed, total, docs, diff_lines):
         print(f"up to date ({total} pages)")
 
 
+def _doc_query(raw):
+    return urlparse(raw).path.rstrip("/").split("/")[-1] if "://" in raw else raw
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mirror", type=Path, help="Cache directory (default ~/.cache/feishu-memory/<space>).")
@@ -929,15 +1892,56 @@ def main():
             "--force-latest", action="store_true", help="Ignore the cached base when no revision is specified."
         )
 
+    lint_p = sub.add_parser("lint", help="Lint local cached Markdown pages against writing and scale rules.")
+    lint_scope = lint_p.add_mutually_exclusive_group()
+    lint_scope.add_argument(
+        "--doc", action="append", default=[], help="Lint specific pages (token, URL, path or title)."
+    )
+    lint_scope.add_argument(
+        "--scope", action="append", default=[], help="Lint pages matching this directory or path prefix."
+    )
+    lint_scope.add_argument("--all", action="store_true", help="Lint all cached non-archive docx pages (default).")
+    lint_p.add_argument(
+        "--include-archive", action="store_true", help="Include 历史归档/ and 论文/每日导读/2026-11/ cold archives."
+    )
+
+    arch_p = sub.add_parser("archive-session", help="Sanitize and upload an agent session transcript to Drive.")
+    arch_p.add_argument("--transcript", type=Path, help="Explicit path to transcript .jsonl file.")
+    arch_p.add_argument("--session-id", help="Session ID to locate across local transcript directories.")
+    arch_p.add_argument(
+        "--platform",
+        choices=("auto", "antigravity", "codex", "claude"),
+        default="auto",
+        help="Transcript platform (default auto).",
+    )
+    arch_p.add_argument("--project", help="Override project name in frontmatter.")
+    arch_p.add_argument("--dry-run", action="store_true", help="Render locally without calling lark-cli.")
+    arch_p.add_argument("--output", type=Path, help="Write rendered Markdown to this path.")
+
+    ls_p = sub.add_parser("list-sessions", help="List archived session files in Drive Agent Sessions folder.")
+    ls_p.add_argument("--since", help="Filter sessions on or after YYYY-MM-DD.")
+    ls_p.add_argument("--until", help="Filter sessions on or before YYYY-MM-DD.")
+    ls_p.add_argument("--json", action="store_true", help="Output JSON array.")
+
     args = parser.parse_args()
+    if args.command == "archive-session" and args.dry_run:
+        _, _, meta = _render_session_local(
+            transcript=args.transcript,
+            session_id=args.session_id,
+            platform=args.platform,
+            project=args.project,
+            output=args.output,
+        )
+        _print_archive_dry_run(meta)
+        return
+
     mirror = Mirror(json.loads(CONFIG.read_text(encoding="utf-8")), args.mirror)
     if args.command == "sync":
         mirror.sync(check_update=args.check_update)
     elif args.command == "status":
         mirror.status()
     elif args.command == "pull":
-        docs = [urlparse(d).path.rstrip("/").split("/")[-1] if "://" in d else d for d in args.doc]
-        mirror.pull(docs, args.scope, args.diff_lines, args.summary)
+        mirror.pull([_doc_query(d) for d in args.doc], args.scope, args.diff_lines, args.summary)
     elif args.command == "locate":
         mirror.locate(args.page, args.text)
     elif args.command == "write-section":
@@ -950,7 +1954,7 @@ def main():
             expected_rev=args.revision_id,
             force_latest=args.force_latest,
         )
-    else:
+    elif args.command == "upsert-table-row":
         cells = json.loads(args.cells_json)
         if not isinstance(cells, list) or not cells:
             sys.exit("--cells-json 必须是非空 JSON 数组。")
@@ -962,6 +1966,19 @@ def main():
             expected_rev=args.revision_id,
             force_latest=args.force_latest,
         )
+    elif args.command == "lint":
+        mirror.lint(only=[_doc_query(d) for d in args.doc], scopes=args.scope, include_archive=args.include_archive)
+    elif args.command == "archive-session":
+        mirror.archive_session(
+            transcript=args.transcript,
+            session_id=args.session_id,
+            platform=args.platform,
+            project=args.project,
+            dry_run=args.dry_run,
+            output=args.output,
+        )
+    elif args.command == "list-sessions":
+        mirror.list_sessions(since=args.since, until=args.until, as_json=args.json)
 
 
 if __name__ == "__main__":

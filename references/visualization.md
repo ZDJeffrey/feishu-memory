@@ -49,7 +49,7 @@ lark-cli sheets +chart-create-basic --as user --spreadsheet-token "$BOOK" --shee
 
 ## 文档内预览
 
-- **导航**。链接或 OpenLink 按钮指向指定工作表。链接标题、悬浮卡片都不能证明正文已显示数值。DocxXML 的 `<sheet token="…" sheet-id="…"/>` 会复制工作表，不能据此承诺持续同步。
+- **导航**：使用链接或 OpenLink 按钮指向目标工作表；DocxXML 的 `<sheet token="…" sheet-id="…"/>` 生成静态工作表副本，需持续同步的数据使用下方联动摘要或直接链接源表。
 - **联动摘要**。核对源和目标的读者范围、数据敏感性。用 `<sheet type="blank"/>` 创建内嵌表，回读其独立 token 与 sheet-id。留出矩形展开区，按需设置列宽和格式。在飞书表格编辑器中输入 `=IMPORTRANGE("源电子表格完整网址","总览!B12:E16")`，另用一个不重叠的单元格引用当前参数。先验证单格或小区域。CLI 拒绝该公式时可在已授权网页端双击单元格录入并回车。遇到新增授权或扩大可见范围须先确认。无法建立联动时提供带版本的快照和源链接。
 - **机制演示**。先写出资源、事件、依赖和完成条件，再从[可复用示例](html5.md)选择合适的模型。将输入、状态推演和绘制分开，所有视图使用同一组事件。只嵌入已授权的必要数据。JSON 安全序列化，小于号写成 `\u003c`，通过文本节点插入。禁用外部依赖、远程脚本、网络请求、凭据、持久化和写回。
 - **写入与保护**。单文件声明 use-iframe、html-box-height-mode 和 description，正文自适应宽度，短图用 auto。按当前 CLI 扩展块文档控制大小，用 `<html5-block path="@./widget.html"/>` 写入。先解析草稿，再以最新 revision_id 定位块操作。用 `docs +fetch --detail full` 读取 HTML 的 data-ref，在 document.reference_map["html5-block"] 中取 data 或 path 对应的实际内容。不得把占位符直接当源码重写。避免整章替换受保护资源。

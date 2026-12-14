@@ -30,8 +30,8 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 | git commit | `Agent 记忆/个人偏好档案.md` 的 Git 提交章节 |
 | 环境或 GPU 工作 | `Agent 记忆/个人偏好档案.md` 环境章节 + `开发机与运行环境/` 对应档案 |
 | 文档与论文写作 | 查 `Agent 记忆/写作规范.md` 和 `任务交付与文档组织.md`。系统论文再读 `Agent 记忆/论文写作规范.md`。方法与练习从 `写作与表达/` 选读，术语和实验条件回到具体项目。 |
-| 知识学习、论文共读、收尾与 Agent 摘要 | 读[学习与知识归纳](references/learning.md)。普通学习按问题推进，精读一篇一会话，按原文章节读图，明确说“收尾”后才写回精读进展。 |
-| 机制讲解、执行推演、自测 | 主动用可编辑画板呈现状态、数据流与依赖，多轨时间线解释等待。改变执行过程才能看清差异时用 [HTML5](references/html5.md) 逐步重放。数值比较、查阈值和排序用表格或统计图。 |
+| 知识学习、论文共读、收尾与会话归档 | 读[学习与知识归纳](references/learning.md)。普通学习按问题推进；精读一篇一会话，明确说“收尾”后才写回精读进展；明确说“收尾至飞书中”时调用 `mirror.py archive-session` 脱敏归档至私有云盘 `Agent Sessions`。 |
+| 机制讲解与交互重放 | 工程与科研专题默认采用技术博客/系统设计文体（首屏结论 + 瓶颈→设计取舍→实测证据），用可编辑画板呈现数据流与依赖；改变执行顺序才能看清状态分叉时用 [HTML5](references/html5.md) 逐步重放（课堂问答与自测仅限显式命名的 `交互学习｜` 页面）。 |
 | 实验对比、图表、看板、文档内预览 | 先读 [图表绘制与交互表达](references/visualization.md)，再按需读 Wiki《图表绘制与交互表达规范》及项目指标定义。共享计算优先 Sheets，静态关系图优先 Mermaid，正文注明联动、快照或教学模型。 |
 | 多 Agent 分工与跨平台桥接 | `Agent 记忆/模型能力与任务分配.md` 与 [Agent 协作](references/agent-collaboration.md)；显式跨平台点名时配合 `agent-bridge`（知识库 `agent-bridge.md`） |
 | 模型评测、定时任务选型与换代 | 读 Wiki《模型评测与升级规范》与《模型能力与任务分配》。区分原生与桥接调用，仅变更指定角色，按[Agent 协作](references/agent-collaboration.md#模型升级与定时任务)核对正式执行和对照运行。 |
@@ -43,18 +43,18 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 
 ## 写入与维护
 
-完整任务结束或用户要求整理时写入飞书，精读按“收尾”指令执行，探索过程留在本地。知识正文保留能独立重建理解的推理与示例，Agent 记忆记录当前约束、依据和续接点，共享事实按稳定标识维护一处。普通主题用索引定位，按[摘要判据](references/learning.md#agent-知识摘要)维护少数复杂专题。正文直接呈现当前有效事实与结论，不写入完整 32/64 位哈希、字节数或操作过程流水账，代码溯源使用 7 位短 commit 链接。
+完整任务结束或用户要求整理时写入飞书，精读按“收尾”指令执行，“收尾至飞书中”调用 `mirror.py archive-session` 脱敏归档会话至私有云盘，探索过程留在本地。内容按受众三分流组织：**人读正文**采用技术博客/系统设计结构（段首直给结论，保留句间因果/转折连接逻辑，每段 1–2 处 `<b>` 重点锚点，新实验破坏性合并取代过时基线，淘汰路线移入 `历史归档/`）；**共享事实**在 Base、Sheets 或项目首页原表单点维护；**Agent 续接记忆**记录当前有效约束与续接点，仅按[摘要判据](references/learning.md#agent-知识摘要)为极少数大型跨项目专题维护独立摘要。正文直接呈现当前有效事实与结论，严禁防御性免责套话、完整 32/64 位哈希、字节数或跨轮次末尾追加流水账，代码溯源使用 7 位短 commit 链接。
 
-1. **单步富 XML 写回（推荐）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动完成基准 `revision_id` 校验、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生资源保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`，完整保留原表 `<colgroup>` 列宽与单元格属性。两命令默认比对本地缓存基准版本，支持 `--revision-id REV` 指定预期远端基准或 `--force-latest` 直接基于远端最新版本写入。
-2. **细粒度块操作**：需要插入锚点、行内替换或处理无 ID 列表分段时，按 [读写操作](references/operations.md) 使用 `mirror.py locate` 与 `lark-cli docs +update` 局部写回。有索引表或状态表的页面必须直接增改表格行，禁止表外追加；日常更新允许直接重写、合并同主题章节并清理过期内容。流程图、依赖图、时序图与简明架构图默认优先使用 `<whiteboard type="mermaid">`。
-3. **回读与索引联动**：写入后检查 `warnings` 并回读核对内容、表格与图示（使用原生 `docs +update` 时手动执行 `mirror.py pull --doc <页面>` 刷新单页缓存）；同步更新所属目录的二级索引页（仅当目录树增减时更新一级索引页）。改坏时用 `+history-list` 与 `+history-revert` 回滚。
-4. **表达与交互**。用户正文保留推导与反例，Agent 续接只提取可检索的条件、证据和待核问题。讲机制时追踪一次具体执行，交互应让读者定位状态变化的原因。注明假设、结论与来源，区分本地测试、飞书回读与客户端验证。共享数据与[跨表引用](references/visualization.md#文档内预览)单独维护，原生资源按块保护。
+1. **单步富 XML 写回与代码级 Linter 门禁（强制默认通道）**：主 Agent 编写完整富格式 DocxXML 后，优先调用 `python3 scripts/mirror.py write-section --doc <页面> --heading <标题> --xml-file /tmp/sec.xml`（自动执行写前 Linter 硬门禁校验、基准 `revision_id` 校验、`<whiteboard type="mermaid">` 临时 `.mmd` 抽离、原生资源保护与单页缓存刷新）；更新索引表或状态表行时直接调用 `python3 scripts/mirror.py upsert-table-row`。写前 Linter 自动阻断免责套话、零粗体长文本墙、断头残句、过载单元格与超长追加膨胀。
+2. **细粒度块操作与巡检**：仅在含原生画板/嵌入资源的章节内做局部块修补或处理无 ID 列表分段时，按 [读写操作](references/operations.md) 使用 `mirror.py locate` 与 `lark-cli docs +update` 局部写回，并在写入刷新后立即运行 `python3 scripts/mirror.py lint --doc <页面>` 校验通过；禁止为绕过 Linter 而裸调 `docs +update`。
+3. **回读、索引联动与无人值守自愈**：写入后检查 `warnings` 并回读核对内容、表格与图示，同步更新所属目录的二级索引页（仅当顶级目录树增减时更新一级索引页）。周期性无人值守维护可结合 `mirror.py list-sessions` 与 `mirror.py lint --all` 自动收敛重复轮次、归档旧稿并修复可读性违规（单次自动治理上限 ≤10 页，改前记录基准 `revision_id`，回读异常自动 `+history-revert` 回滚）。
+4. **表达与交互**：人读正文保留关键推导与有效反例，讲机制时追踪一次具体执行，交互组件用于定位状态分叉原因，静态表格与统计图用于同维数值比较。共享数据与[跨表引用](references/visualization.md#文档内预览)单处维护，原生资源按块保护。
 
 ## 写入范围与确认红线
 
-写入严格限定在记忆 Wiki 空间内；外部资料默认只读（见 [外部资源接入](references/external-resources.md)）。以下操作必须先向用户说明目标与影响并取得确认：
+日常与周期性自动维护在记忆 Wiki 空间内自动完成内容收敛、状态同步、过时材料移入所属 `历史归档/` 及可读性修复；授权会话归档限定写入私有云盘 `Agent Sessions` 目录；外部资料默认只读（见 [外部资源接入](references/external-resources.md)）。以下不可逆或越界操作必须先向用户说明目标与影响并取得确认：
 
-- 删除或移动文档、文件夹、Wiki 节点；
-- 修改分享、成员与权限设置；
-- 整篇 `overwrite` 或跨多章大幅推倒重建；
-- 写入知识库之外的位置或扩大外部资料读写范围。
+- 永久物理删除无归档备份的文档、文件夹或 Wiki 节点，或跨一级项目移动目录树；
+- 修改分享、成员与对外权限设置；
+- 交互会话中未经讨论的整篇 `overwrite` 推倒重建；
+- 写入知识库与 `Agent Sessions` 之外的位置或扩大外部资料读写范围。

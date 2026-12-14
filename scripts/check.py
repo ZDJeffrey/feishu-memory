@@ -709,5 +709,549 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         self.assertEqual(update_call[update_call.index("--end-block-id") + 1], "li2")
 
 
+class XmlAndMarkdownLintChecks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.cache = self.root / "cache"
+
+    def test_lint_xml_payload_allows_clean_doc_and_exemptions(self):
+        clean_xml = (
+            '<h1 seq="auto">机制说明</h1>'
+            "<p><b>核心结论</b>：双缓冲流水线将搬运延迟隐藏到计算窗口内，吞吐提升 1.42 倍。</p>"
+            "<p>代码示例包含忽略词：<code>不代表真实结果</code>。</p>"
+            '<pre language="python">def f():\n    # 简化伪代码，省略错误处理\n    return 1</pre>'
+            '<whiteboard type="mermaid">flowchart LR\n  A["不能据此"] --> B["本轮未验证 & 通过"]</whiteboard>'
+            "<latex>x \\text{不代表}</latex>"
+            f"<callout><p>{'说明' * 130}</p></callout>"
+            "<table><thead><tr><th>实验配置</th><th>吞吐指标</th></tr></thead>"
+            f"<tbody><tr><td><p>基线</p></td><td><p>{'测' * 250}<br/><br/><br/>"
+            '<a href="https://a">1</a><a href="https://b">2</a><a href="https://c">3</a>'
+            '<a href="https://d">4</a><a href="https://e">5</a></p></td></tr></tbody></table>'
+        )
+        mirror.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md")
+
+        exempt_xml = "<p>测试通过，不代表上线可用；想一想为什么？</p>"
+        mirror.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作规范.md")
+        quiz_xml = "<p>先猜一猜下一阶段显存会如何变化？</p>"
+        mirror.lint_xml_payload(quiz_xml, page_path="记忆系统/交互学习｜双缓冲.md")
+
+    def test_lint_xml_payload_blocks_disclaimer_wall_fragment_quiz_and_fat_cell(self):
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload("<p>回归通过，不代表并发可用。</p>", page_path="项目.md")
+        self.assertIn("anti_disclaimer", str(ctx.exception))
+        self.assertIn("不代表", str(ctx.exception))
+
+        # Single paragraph > 240 chars without <b>
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(f"<p>{'字' * 245}</p>")
+        self.assertIn("anti_text_wall", str(ctx.exception))
+
+        # Nested <b> satisfies bold requirement
+        mirror.lint_xml_payload(f'<p><a href="https://x"><b>结论</b></a>：{"字" * 245}</p>')
+
+        # 4 consecutive > 110 chars without <b>
+        four_paras = "".join(f"<p>{'段' * 115}</p>" for _ in range(4))
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(four_paras)
+        self.assertIn("anti_text_wall", str(ctx.exception))
+
+        # Heading breaks consecutive run
+        broken_run = f"<p>{'段' * 115}</p><p>{'段' * 115}</p><h2>小节</h2><p>{'段' * 115}</p><p>{'段' * 115}</p>"
+        mirror.lint_xml_payload(broken_run)
+
+        # Fragment after heading & quiz phrase
+        for bad_xml in (
+            "<h2>是否兼容？</h2><p>不是。</p>",
+            "<h2>失败原因</h2><p>主要有：</p>",
+            "<p>不妨想一想为什么这里会阻塞。</p>",
+        ):
+            with self.subTest(bad_xml=bad_xml), self.assertRaises(SystemExit) as ctx:
+                mirror.lint_xml_payload(bad_xml, page_path="普通页.md")
+            self.assertIn("anti_fragment_and_quiz", str(ctx.exception))
+
+        # Index table thresholds (190 chars, 2 <br>, 4 <a>) vs tech table (320 chars, 4 <br>)
+        index_over_chars = (
+            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
+            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 195}</p></td></tr></tbody></table>"
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(index_over_chars)
+        self.assertIn("anti_fat_cell", str(ctx.exception))
+
+        index_over_links = (
+            "<table><thead><tr><th>主题</th><th>按任务查找</th></tr></thead>"
+            "<tbody><tr><td><p>模块</p></td><td><p>"
+            + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(5))
+            + "</p></td></tr></tbody></table>"
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(index_over_links)
+        self.assertIn("anti_fat_cell", str(ctx.exception))
+
+        tech_over_br = (
+            "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
+            "<tbody><tr><td><p>A</p></td><td><p>1<br/>2<br/>3<br/>4<br/>5<br/>6</p></td></tr></tbody></table>"
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(tech_over_br)
+        self.assertIn("anti_fat_cell", str(ctx.exception))
+
+    def test_lint_xml_payload_bloat_and_write_gates_abort_before_update(self):
+        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(421)) + "</ul>"
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(many_items, page_path="普通页面.md")
+        self.assertIn("anti_append_bloat", str(ctx.exception))
+
+        # Exempt pages pass bloat check
+        for exempt_path in (
+            "ElasticFusers/历史归档/早期记录.md",
+            "模型推理优化实践/Hy-image3.5/部署配置快照.md",
+            "写作与表达/技术写作学习指南.md",
+        ):
+            mirror.lint_xml_payload(many_items, page_path=exempt_path)
+
+        # Mirror.write_section and Mirror.upsert_table_row abort before docs +update
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        m.manifest["nodes"] = {"tok1": _node("目标页", path="目标页.md", obj="obj1")}
+        m.pull = MagicMock()
+
+        long_existing = "".join(f'<p id="p{i}">已有 {i}</p>' for i in range(415))
+        doc_xml = (
+            '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
+            f'<h1 id="h2">其余</h1>{long_existing}'
+            '<table id="tbl1"><thead><tr><th>配置</th><th>指标</th></tr></thead>'
+            "<tbody><tr><td><p>k1</p></td><td><p>v1</p></td></tr></tbody></table>"
+        )
+        sec_file = self.root / "sec.xml"
+        sec_file.write_text("<h1>章节</h1>" + "".join(f"<p>新增 {i}</p>" for i in range(10)), encoding="utf-8")
+        m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
+        with self.assertRaises(SystemExit) as ctx:
+            m.write_section("目标页", sec_file, heading="章节")
+        self.assertIn("anti_append_bloat", str(ctx.exception))
+        self.assertEqual(m.cli.call_count, 1)
+
+        m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
+        with self.assertRaises(SystemExit) as ctx:
+            m.upsert_table_row("目标页", "k2", ["k2", "v2，不代表全部场景。"])
+        self.assertIn("anti_disclaimer", str(ctx.exception))
+        self.assertEqual(m.cli.call_count, 1)
+
+    def test_mirror_lint_markdown_scanning(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        docs = self.cache / "docs"
+        nodes = {
+            "clean": _node("Clean", path="Clean.md"),
+            "stub": {**_node("SheetStub", path="SheetStub.md"), "type": "sheet"},
+            "arch": _node("Old", path="历史归档/Old.md"),
+            "cold": _node("Nov", path="论文/每日导读/2026-11/2026-11-06.md"),
+            "bad": _node("Bad", path="Bad.md"),
+        }
+        m.manifest["nodes"] = nodes
+        mirror.atomic_write_text(m.manifest_path, json.dumps({"nodes": nodes}))
+
+        mirror.atomic_write_text(
+            docs / "Clean.md",
+            "---\ntitle: Clean\n---\n\n<title>Clean</title>\n\n"
+            "**核心结论**：功能正常。行内代码 `不能据此` 与代码块均豁免。\n\n"
+            "```python\n# 不代表真实结果，简化伪代码\n```\n\n"
+            "| 主题 | 按任务查找 |\n|-|-|\n"
+            "| [入口](https://a) | [子页1](https://b) · [子页2](https://c) |\n",
+        )
+        mirror.atomic_write_text(docs / "SheetStub.md", "本轮未验证\n")
+        mirror.atomic_write_text(docs / "历史归档/Old.md", "历史说明，不能外推。\n" + "内容行\n" * 490)
+        mirror.atomic_write_text(docs / "论文/每日导读/2026-11/2026-11-06.md", "仅用于筛选。\n")
+        mirror.atomic_write_text(
+            docs / "Bad.md",
+            "---\ntitle: Bad\n---\n\n# 为什么失败\n\n不是。\n\n"
+            + f"{'长' * 245}\n\n"
+            + "实验通过，不代表线上稳定；先猜一猜结果。\n\n"
+            + "| 页面 | 内容摘要 |\n|-|-|\n"
+            + f"| 索引 | {'超' * 195} |\n",
+        )
+
+        with redirect_stdout(StringIO()) as out:
+            m.lint(only=["Clean"])
+        self.assertIn("lint clean (1 pages)", out.getvalue())
+
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            m.lint()
+        self.assertEqual(ctx.exception.code, 1)
+        output = out.getvalue()
+        self.assertIn("Bad.md: [anti_disclaimer]", output)
+        self.assertIn("Bad.md: [anti_text_wall]", output)
+        self.assertIn("Bad.md: [anti_fragment_and_quiz]", output)
+        self.assertIn("Bad.md: [anti_fat_cell]", output)
+        self.assertNotIn("SheetStub.md", output)
+        self.assertNotIn("历史归档/Old.md", output)
+        self.assertNotIn("2026-11-06.md", output)
+
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            m.lint(include_archive=True)
+        self.assertEqual(ctx.exception.code, 1)
+        arch_out = out.getvalue()
+        self.assertIn("历史归档/Old.md: [anti_disclaimer]", arch_out)
+        self.assertNotIn("历史归档/Old.md: [anti_append_bloat]", arch_out)
+        self.assertIn("2026-11-06.md: [anti_disclaimer]", arch_out)
+
+
+class SessionArchiveChecks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.cache = self.root / "cache"
+        self.config_path = self.root / "config.json"
+        self.config_path.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
+
+    def test_redact_secrets_masks_known_patterns(self):
+        raw = (
+            "key1=sk-proj1234567890abcdef "
+            "app=cli_a1b2c3d4e5f6g7 "
+            "hdr='Bearer abcdef1234567890._~+/=' "
+            "api_key=my_secret_key_987654 "
+            'password: "topSecretPass1234" '
+            "normal=short_val"
+        )
+        redacted = mirror.redact_secrets(raw)
+        for leak in ("sk-proj", "cli_a1b2", "abcdef1234567890", "my_secret_key_987654", "topSecretPass1234"):
+            self.assertNotIn(leak, redacted)
+        self.assertIn("[REDACTED]", redacted)
+        self.assertIn("normal=short_val", redacted)
+
+    def test_archive_session_parses_antigravity_codex_and_claude_dry_run(self):
+        # Antigravity JSONL
+        agy_dir = self.root / "home/.gemini/antigravity/brain/conv-agy-99/.system_generated/logs"
+        agy_dir.mkdir(parents=True)
+        agy_log = agy_dir / "transcript.jsonl"
+        agy_log.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "USER_INPUT",
+                            "created_at": "2026-12-14T15:00:00Z",
+                            "content": (
+                                "<USER_REQUEST>\n分析 token=superSecretToken1234\n</USER_REQUEST>\n"
+                                "<ADDITIONAL_METADATA>ignored meta</ADDITIONAL_METADATA>"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-14T15:01:00Z",
+                            "content": "完成检查，调用 sk-1234567890abcdef1234",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"' + "x" * 140 + '"'}}],
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Codex JSONL
+        codex_dir = self.root / "home/.codex/sessions/2026/12/14"
+        codex_dir.mkdir(parents=True)
+        codex_log = codex_dir / "rollout-codex.jsonl"
+        codex_log.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "timestamp": "2026-12-14T01:00:00Z",
+                            "payload": {"session_id": "codex-sid-7", "cwd": "/work/ElasticFusers"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-14T01:01:00Z",
+                            "payload": {
+                                "type": "message",
+                                "role": "developer",
+                                "content": [{"type": "input_text", "text": "developer prompt"}],
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-14T01:02:00Z",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": (
+                                            "# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>\n"
+                                            "<environment_context>env</environment_context>\n请排查编译失败"
+                                        ),
+                                    }
+                                ],
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-14T01:03:00Z",
+                            "payload": {
+                                "type": "function_call",
+                                "name": "exec_command",
+                                "arguments": json.dumps({"cmd": "pytest -q"}),
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-14T01:03:05Z",
+                            "payload": {"type": "function_call_output", "output": "VERY_LONG_STDOUT_IGNORED"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-14T01:04:00Z",
+                            "payload": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "已定位缺依赖。"}],
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Claude JSONL
+        claude_dir = self.root / "home/.claude/projects/demo"
+        claude_dir.mkdir(parents=True)
+        claude_log = claude_dir / "claude-sid-1.jsonl"
+        claude_log.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "sessionId": "claude-sid-1",
+                            "cwd": "/work/TorchOmni",
+                            "timestamp": "2026-12-14T02:00:00Z",
+                            "message": {"content": "检查缓存"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "timestamp": "2026-12-14T02:01:00Z",
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "开始读取配置"},
+                                    {"type": "tool_use", "name": "Read", "input": {"file_path": "/etc/hosts"}},
+                                ]
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        m = mirror.Mirror(dict(MIRROR_CONFIG), self.cache)
+        m.cli = MagicMock()
+        agy_out = self.root / "agy.md"
+        with (
+            patch.object(Path, "home", return_value=self.root / "home"),
+            patch.object(mirror.py_platform, "node", return_value="macbook.local"),
+            redirect_stdout(StringIO()) as stdout,
+        ):
+            meta = m.archive_session(session_id="conv-agy-99", dry_run=True, output=agy_out)
+        m.cli.assert_not_called()
+        self.assertEqual(meta["filename"], "2026-12-14__antigravity__conv-agy-99.md")
+        self.assertIn("dry-run:", stdout.getvalue())
+        agy_text = agy_out.read_text(encoding="utf-8")
+        self.assertIn("host: macbook\n", agy_text)
+        self.assertIn("user_turns: 1\n", agy_text)
+        self.assertIn("started_at: 2026-12-14T23:00:00+08:00", agy_text)
+        self.assertNotIn("ignored meta", agy_text)
+        self.assertNotIn("superSecretToken1234", agy_text)
+        self.assertNotIn("sk-1234567890abcdef1234", agy_text)
+        self.assertIn("[REDACTED]", agy_text)
+        self.assertIn("...", agy_text)
+
+        codex_out = self.root / "codex.md"
+        with (
+            patch.object(Path, "home", return_value=self.root / "home"),
+            redirect_stdout(StringIO()),
+        ):
+            c_meta = m.archive_session(session_id="codex-sid-7", dry_run=True, output=codex_out)
+        self.assertEqual(c_meta["filename"], "2026-12-14__codex__codex-sid-7.md")
+        codex_text = codex_out.read_text(encoding="utf-8")
+        self.assertIn("project: ElasticFusers", codex_text)
+        self.assertIn("请排查编译失败", codex_text)
+        self.assertIn("`exec_command`: pytest -q", codex_text)
+        self.assertNotIn("developer prompt", codex_text)
+        self.assertNotIn("AGENTS.md instructions", codex_text)
+        self.assertNotIn("VERY_LONG_STDOUT_IGNORED", codex_text)
+
+        claude_out = self.root / "claude.md"
+        with redirect_stdout(StringIO()):
+            cl_meta = m.archive_session(transcript=claude_log, dry_run=True, output=claude_out)
+        self.assertEqual(cl_meta["filename"], "2026-12-14__claude__claude-sid-1.md")
+        claude_text = claude_out.read_text(encoding="utf-8")
+        self.assertIn("project: TorchOmni", claude_text)
+        self.assertIn("`Read`: /etc/hosts", claude_text)
+
+    def test_archive_session_folder_creation_and_idempotent_overwrite_and_list(self):
+        log = self.root / "sess.jsonl"
+        log.write_text(
+            json.dumps(
+                {
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T04:00:00Z",
+                    "payload": {"session_id": "sid-42", "cwd": "/tmp/demo"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-14T04:01:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 1) Folder missing -> creates "Agent Sessions", writes folder_token to CONFIG, uploads new file
+        calls = []
+
+        def cli_create_then_upload(*args, cwd=None):
+            calls.append(args)
+            if args[:3] == ("drive", "files", "list"):
+                params = json.loads(args[args.index("--params") + 1])
+                if "folder_token" not in params:
+                    return {"files": [{"name": "Other", "type": "folder", "token": "fld_other"}]}
+                return {"files": [], "has_more": False}
+            if args[:2] == ("drive", "+create-folder"):
+                return {"token": "fld_sessions_1"}
+            if args[:2] == ("drive", "+upload"):
+                return {"file_token": "file_new_1"}
+            return {}
+
+        m = mirror.Mirror(dict(MIRROR_CONFIG), self.cache)
+        m.cli = cli_create_then_upload
+        with patch.object(mirror, "CONFIG", self.config_path), redirect_stdout(StringIO()):
+            m.archive_session(transcript=log)
+
+        saved_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cfg["sessions"]["folder_token"], "fld_sessions_1")
+        upload_1 = next(c for c in calls if c[:2] == ("drive", "+upload"))
+        self.assertIn("--folder-token", upload_1)
+        self.assertEqual(upload_1[upload_1.index("--folder-token") + 1], "fld_sessions_1")
+        self.assertNotIn("--file-token", upload_1)
+
+        # 2) Folder configured and file __sid-42.md already exists -> overwrites via --file-token
+        calls.clear()
+
+        def cli_overwrite(*args, cwd=None):
+            calls.append(args)
+            if args[:3] == ("drive", "files", "list"):
+                return {
+                    "files": [
+                        {"name": "2026-12-10__codex__sid-42.md", "token": "file_existing_42"},
+                        {"name": "2026-12-08__claude__sid-10.md", "token": "file_10"},
+                        {"name": "2026-12-14__antigravity__sid-99.md", "token": "file_99"},
+                        {"name": "notes.txt", "token": "file_txt"},
+                    ],
+                    "has_more": False,
+                }
+            if args[:2] == ("drive", "+upload"):
+                return {"file_token": "file_existing_42"}
+            return {}
+
+        m2 = mirror.Mirror(json.loads(self.config_path.read_text(encoding="utf-8")), self.cache)
+        m2.cli = cli_overwrite
+        with patch.object(mirror, "CONFIG", self.config_path), redirect_stdout(StringIO()):
+            m2.archive_session(transcript=log)
+        upload_2 = next(c for c in calls if c[:2] == ("drive", "+upload"))
+        self.assertIn("--file-token", upload_2)
+        self.assertEqual(upload_2[upload_2.index("--file-token") + 1], "file_existing_42")
+        self.assertNotIn("--folder-token", upload_2)
+        self.assertFalse(any(c[:2] == ("drive", "+create-folder") for c in calls))
+
+        # 3) list-sessions parses filenames and filters by --since / --until
+        with (
+            patch.object(mirror, "CONFIG", self.config_path),
+            redirect_stdout(StringIO()) as out,
+        ):
+            items = m2.list_sessions(since="2026-12-09", until="2026-12-12", as_json=True)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(len(items), 1)
+        self.assertEqual(parsed[0]["session_id"], "sid-42")
+        self.assertEqual(parsed[0]["platform"], "codex")
+        self.assertEqual(parsed[0]["file_token"], "file_existing_42")
+
+        # 4) Existing "Agent Sessions" folder in Drive root is discovered without +create-folder
+        cfg_no_sess = self.root / "config_nosess.json"
+        cfg_no_sess.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
+        calls.clear()
+
+        def cli_discover(*args, cwd=None):
+            calls.append(args)
+            if args[:3] == ("drive", "files", "list"):
+                params = json.loads(args[args.index("--params") + 1])
+                if "folder_token" not in params:
+                    return {"files": [{"name": "Agent Sessions", "type": "folder", "token": "fld_found"}]}
+                return {"files": [], "has_more": False}
+            return {"file_token": "file_new_2"}
+
+        m3 = mirror.Mirror(dict(MIRROR_CONFIG), self.cache)
+        m3.cli = cli_discover
+        with patch.object(mirror, "CONFIG", cfg_no_sess), redirect_stdout(StringIO()):
+            m3.archive_session(transcript=log)
+        self.assertEqual(json.loads(cfg_no_sess.read_text(encoding="utf-8"))["sessions"]["folder_token"], "fld_found")
+        self.assertFalse(any(c[:2] == ("drive", "+create-folder") for c in calls))
+
+        # 5) CLI main() handles archive-session --dry-run without CONFIG and rejects --skip-lint
+        missing_cfg = self.root / "missing_config.json"
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(sys, "argv", ["mirror.py", "archive-session", "--transcript", str(log), "--dry-run"]),
+            redirect_stdout(StringIO()) as out,
+        ):
+            mirror.main()
+        self.assertIn("2026-12-14__codex__sid-42.md", out.getvalue())
+
+        with (
+            patch.object(
+                sys, "argv", ["mirror.py", "write-section", "--doc", "x", "--xml-file", "y", "--all", "--skip-lint"]
+            ),
+            redirect_stderr(StringIO()),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            mirror.main()
+        self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
