@@ -641,6 +641,70 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         self.assertIn('A["输入"] --> B["输出 & 校验"]', (self.root / "_mmd_0.mmd").read_text(encoding="utf-8"))
         self.assertIn("X --> Y", (self.root / "_mmd_1.mmd").read_text(encoding="utf-8"))
 
+    def test_dump_section_formats_draft_xml_and_roundtrips_write_section(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        m.manifest["nodes"] = {"tok1": _node("架构", path="架构.md", obj="obj1", rev=5)}
+        m._refresh_tokens = MagicMock()
+        doc_xml = (
+            '<title id="t0">架构</title>'
+            '<h1 id="h1" seq="auto" seq-marker="1.">设计</h1>'
+            '<callout id="c1" icon="bulb"><p id="p1"><b>核心</b>：流水线调度。</p></callout>'
+            '<table id="tbl1"><colgroup><col width="120"/><col width="240"/></colgroup>'
+            '<thead><tr id="tr0"><th><p>项</p></th><th><p>值</p></th></tr></thead>'
+            '<tbody><tr id="tr1"><td><p>A</p></td><td><p>1</p></td></tr>'
+            '<tr id="tr2"><td><p>B</p></td><td><p>2</p></td></tr></tbody></table>'
+            '<ul id="u1"><li id="l1">条目一</li><li id="l2">条目二</li></ul>'
+            '<whiteboard id="w1" token="t1" type="mermaid">flowchart LR\n  A --&gt; B</whiteboard>'
+            '<h1 id="h2">其他</h1><p id="p2">末尾<whiteboard id="w2" token="native9"/></p>'
+        )
+        mmd_contents = []
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 5, "content": doc_xml}}
+            if args[:2] == ("docs", "+update"):
+                mmd_contents.append((Path(cwd) / "_mmd_0.mmd").read_text(encoding="utf-8"))
+                return {"revision_id": 6, "warnings": []}
+            return {}
+
+        m.cli = fake_cli
+        out_sec = self.root / "sec.xml"
+        with redirect_stdout(StringIO()) as out:
+            m.dump_section("架构", out_sec, heading="设计")
+        summary = out.getvalue()
+        self.assertIn("已导出：架构.md ->", summary)
+        self.assertIn("rev=5, blocks=5, lines=", summary)
+        self.assertNotIn("受保护资源", summary)
+
+        dumped = out_sec.read_text(encoding="utf-8")
+        self.assertNotIn("id=", dumped)
+        self.assertNotIn("seq-marker", dumped)
+        self.assertNotIn("token=", dumped)
+        self.assertIn('<h1 seq="auto">设计</h1>', dumped)
+        self.assertIn('<whiteboard type="mermaid">\nflowchart LR\n  A --> B\n</whiteboard>', dumped)
+        lines = dumped.splitlines()
+        self.assertEqual(sum(1 for ln in lines if ln.startswith("<tr>")), 3)
+        self.assertEqual(sum(1 for ln in lines if ln.startswith("<li>")), 2)
+        self.assertEqual(sum(1 for ln in lines if ln.startswith("<colgroup>")), 1)
+        self.assertIn('<callout icon="bulb">', lines)
+
+        with redirect_stdout(StringIO()) as wr_out:
+            m.write_section("架构", out_sec, heading="设计")
+        self.assertIn("写入完成：架构.md (base rev 5, warnings=[])", wr_out.getvalue())
+        self.assertNotIn("[lint-warn]", wr_out.getvalue())
+        self.assertEqual(mmd_contents, ["flowchart LR\n  A --> B\n"])
+
+        out_full = self.root / "full.xml"
+        with redirect_stdout(StringIO()) as full_out:
+            m.dump_section("架构", out_full, dump_all=True, keep_ids=True)
+        self.assertIn("受保护资源=1", full_out.getvalue())
+        full_text = out_full.read_text(encoding="utf-8")
+        self.assertIn('<title id="t0">架构</title>', full_text)
+        self.assertIn('<h1 id="h1" seq="auto">设计</h1>', full_text)
+        self.assertIn('token="t1"', full_text)
+        extracted = mirror.prepare_mermaid_files(full_text, self.root)
+        self.assertIn('path="@./_mmd_0.mmd"', extracted)
+
     def test_write_section_aborts_before_replacing_protected_resources(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": _node("架构", obj="obj1")}
@@ -1161,6 +1225,45 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
             with self.subTest(ops=ops_list), self.assertRaisesRegex(SystemExit, expected_msg):
                 m.batch(bad_spec_file)
 
+    def test_batch_dump_section_and_lint_xml_files(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        m.manifest["nodes"] = {"tokA": _node("PageA", path="PageA.md", obj="objA", rev=3)}
+        m.cli = MagicMock(
+            return_value={
+                "document": {
+                    "revision_id": 3,
+                    "content": '<title id="t">PageA</title><h1 id="h1">S1</h1><p id="p1"><b>结论</b>：双缓冲流水线将搬运延迟隐藏到计算窗口内。</p>',
+                }
+            }
+        )
+        dumped_xml = self.root / "dumped.xml"
+        spec = self.root / "dump_lint_ops.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "ops": [
+                        {"op": "dump-section", "doc": "PageA", "heading": "S1", "out": str(dumped_xml)},
+                        {"op": "lint", "xml_files": [str(dumped_xml)], "doc": "PageA", "strict": True},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with redirect_stdout(StringIO()) as out:
+            m.batch(spec)
+        text = out.getvalue()
+        self.assertIn("已导出：PageA.md ->", text)
+        self.assertIn("xml lint clean: 1 files (2 logical lines)", text)
+        self.assertIn("batch complete: 2 ops", text)
+
+        for bad_op, msg in (
+            ([{"op": "dump_section", "doc": "PageA", "out": str(dumped_xml)}], "需要 heading 或 all=true"),
+            ([{"op": "lint", "xml_files": []}], "xml_files 必须是非空数组"),
+        ):
+            spec.write_text(json.dumps({"ops": bad_op}), encoding="utf-8")
+            with self.subTest(op=bad_op), self.assertRaisesRegex(SystemExit, msg):
+                m.batch(spec)
+
 
 class XmlAndMarkdownLintChecks(unittest.TestCase):
     def setUp(self):
@@ -1516,6 +1619,81 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         md_hard_851, md_soft_851 = mirror.find_markdown_lint_issues("- 行\n" * 851, page_path="普通页.md")
         self.assertTrue(any("hard_extreme_bloat" in e for e in md_hard_851))
         self.assertEqual(md_soft_851, [])
+
+    def test_lint_xml_file_offline_cli_and_exemptions(self):
+        missing_cfg = self.root / "missing_config.json"
+        clean_xf = self.root / "clean.xml"
+        warn_xf = self.root / "warn.xml"
+        bad_xf = self.root / "bad.xml"
+        broken_xf = self.root / "broken.xml"
+
+        clean_xf.write_text(
+            "<h1>概述</h1>\n<p><b>核心结论</b>：离线检查通过。</p>\n<ul>\n<li>条目 1</li>\n<li>条目 2</li>\n</ul>\n",
+            encoding="utf-8",
+        )
+        warn_xf.write_text("<p>回归通过，不能外推至全部场景。</p>\n", encoding="utf-8")
+        bad_xf.write_text("<h2>原因</h2>\n<p>不是。</p>\n", encoding="utf-8")
+        broken_xf.write_text("<p>unclosed", encoding="utf-8")
+
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(clean_xf)]),
+            redirect_stdout(StringIO()) as out,
+        ):
+            mirror.main()
+        self.assertIn("xml lint clean: 1 files (4 logical lines)", out.getvalue())
+
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(warn_xf)]),
+            redirect_stdout(StringIO()) as out,
+        ):
+            mirror.main()
+        self.assertIn("[L1-warn] [anti_disclaimer]", out.getvalue())
+        self.assertIn("xml lint passed with 1 warnings (1 files, 1 logical lines)", out.getvalue())
+
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(warn_xf), "--strict"]),
+            redirect_stdout(StringIO()) as out,
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            mirror.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("xml lint failed (strict)", out.getvalue())
+
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(
+                sys,
+                "argv",
+                ["mirror.py", "lint", "--xml-file", str(warn_xf), "--doc", "知识与协作入口/Agent 记忆/写作规范.md"],
+            ),
+            redirect_stdout(StringIO()) as out,
+        ):
+            mirror.main()
+        self.assertIn("xml lint clean: 1 files (1 logical lines)", out.getvalue())
+
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(bad_xf), "--xml-file", str(warn_xf)]),
+            redirect_stdout(StringIO()) as out,
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            mirror.main()
+        self.assertEqual(ctx.exception.code, 1)
+        multi_out = out.getvalue()
+        self.assertIn("[L0-error] bad.xml: [hard_orphan_fragment]", multi_out)
+        self.assertIn("[L1-warn] warn.xml: [anti_disclaimer]", multi_out)
+        self.assertIn("xml lint failed: 1 L0 errors, 1 L1 warnings in 2/2 files (3 logical lines)", multi_out)
+
+        with (
+            patch.object(mirror, "CONFIG", missing_cfg),
+            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(broken_xf)]),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            mirror.main()
+        self.assertIn("DocxXML 解析失败", str(ctx.exception))
 
 
 class SessionArchiveChecks(unittest.TestCase):

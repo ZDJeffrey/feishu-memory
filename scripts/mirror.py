@@ -2,6 +2,7 @@
 """Maintain a lazy-loaded Markdown cache and atomic XML write helpers for the memory Wiki."""
 
 import argparse
+import copy
 import difflib
 import hashlib
 import json
@@ -29,7 +30,7 @@ except ImportError:
 CONFIG = Path(os.environ.get("FEISHU_MEMORY_CONFIG", Path.home() / ".config/feishu-memory/config.json"))
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HEADING = re.compile(r"h([1-9])$")
-MERMAID_WB_RE = re.compile(r'<whiteboard\s+type="mermaid"\s*>([\s\S]*?)</whiteboard>')
+MERMAID_WB_RE = re.compile(r'<whiteboard\b(?![^>]*\bpath=)[^>]*\btype="mermaid"[^>]*>([\s\S]*?)</whiteboard>')
 NATIVE_RESOURCE_TAGS = {"sheet", "bitable", "base_ref", "html5-block", "synced_reference", "synced_source"}
 VER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 MIN_LARK_CLI = (1, 0, 100)
@@ -372,6 +373,74 @@ def prepare_mermaid_files(xml_content, work_dir):
     return MERMAID_WB_RE.sub(repl, xml_content)
 
 
+def _tostring_stripped(el):
+    return ET.tostring(el, encoding="unicode").strip()
+
+
+def _open_tag(el):
+    empty = ET.tostring(ET.Element(el.tag, el.attrib), encoding="unicode", short_empty_elements=False)
+    return empty[: -len(el.tag) - 3]
+
+
+def _serialize_draft_block(block):
+    children = list(block)
+    if block.tag in ("ul", "ol", "callout", "blockquote"):
+        if (
+            not (block.text and block.text.strip())
+            and children
+            and all(not (c.tail and c.tail.strip()) for c in children)
+        ):
+            inner = "\n".join(_serialize_draft_block(child) for child in children)
+            return f"{_open_tag(block)}\n{inner}\n</{block.tag}>"
+        return _tostring_stripped(block)
+    if block.tag == "table":
+        if (
+            not (block.text and block.text.strip())
+            and children
+            and all(not (c.tail and c.tail.strip()) for c in children)
+        ):
+            lines = [_open_tag(block)]
+            for child in children:
+                grand = list(child)
+                if (
+                    child.tag in ("thead", "tbody")
+                    and not (child.text and child.text.strip())
+                    and grand
+                    and all(not (g.tail and g.tail.strip()) for g in grand)
+                ):
+                    lines.append(_open_tag(child))
+                    lines.extend(_tostring_stripped(row) for row in grand)
+                    lines.append(f"</{child.tag}>")
+                else:
+                    lines.append(_tostring_stripped(child))
+            lines.append(f"</{block.tag}>")
+            return "\n".join(lines)
+        return _tostring_stripped(block)
+    if block.tag == "whiteboard" and block.get("type") == "mermaid":
+        code = "".join(block.itertext()).strip()
+        if code:
+            return f"{_open_tag(block)}\n{code}\n</whiteboard>"
+        return f"{_open_tag(block)}</whiteboard>"
+    return _tostring_stripped(block)
+
+
+def format_draft_xml(blocks, keep_ids=False):
+    """Format parsed DocxXML blocks into edit_file-friendly multi-line draft XML."""
+    parts = []
+    for block in blocks:
+        clone = copy.deepcopy(block)
+        clone.tail = None
+        for el in clone.iter():
+            if HEADING.match(el.tag):
+                el.attrib.pop("seq-marker", None)
+            if not keep_ids:
+                el.attrib.pop("id", None)
+                if el.tag == "whiteboard" and el.get("type") == "mermaid":
+                    el.attrib.pop("token", None)
+        parts.append(_serialize_draft_block(clone))
+    return "\n".join(parts)
+
+
 def last_sibling_block_id(block):
     if block.get("id"):
         return block.get("id")
@@ -640,6 +709,50 @@ def lint_xml_payload(xml_text, page_path="", full_blocks_after=None):
     if hard_errors:
         sys.exit("DocxXML L0 安全门禁未通过，已中止写入：\n" + "\n".join(f"- {item}" for item in hard_errors))
     return soft_warnings
+
+
+def lint_xml_files(xml_files, page_hint="", strict=False):
+    """Lint local draft DocxXML file(s) offline and exit 1 on L0 errors (or L1 warnings with strict=True)."""
+    paths = [Path(xf) for xf in xml_files]
+    multi = len(paths) > 1
+    all_hard = []
+    all_soft = []
+    bad_files = 0
+    total_logical_lines = 0
+    for xf in paths:
+        if not xf.is_file():
+            sys.exit(f"XML 文件不存在：{xf}")
+        raw_xml = xf.read_text(encoding="utf-8")
+        file_hard, file_soft = find_xml_lint_issues(raw_xml, page_path=page_hint)
+        top_blocks = [b for b in _parse_xml_blocks(raw_xml) if b.tag != "title"]
+        total_logical_lines += sum(_block_logical_lines(b) for b in top_blocks)
+        if file_hard or file_soft:
+            bad_files += 1
+            prefix = f"{xf.name}: " if multi else ""
+            all_hard.extend(f"{prefix}{line}" for line in file_hard)
+            all_soft.extend(f"{prefix}{line}" for line in file_soft)
+    for line in all_hard:
+        print(f"[L0-error] {line}")
+    for line in all_soft:
+        print(f"[L1-warn] {line}")
+    if all_hard:
+        print(
+            f"xml lint failed: {len(all_hard)} L0 errors, {len(all_soft)} L1 warnings"
+            f" in {bad_files}/{len(paths)} files ({total_logical_lines} logical lines)"
+        )
+        sys.exit(1)
+    if all_soft:
+        if strict:
+            print(
+                f"xml lint failed (strict): {len(all_soft)} L1 warnings"
+                f" in {bad_files}/{len(paths)} files ({total_logical_lines} logical lines)"
+            )
+            sys.exit(1)
+        print(
+            f"xml lint passed with {len(all_soft)} warnings ({len(paths)} files, {total_logical_lines} logical lines)"
+        )
+        return
+    print(f"xml lint clean: {len(paths)} files ({total_logical_lines} logical lines)")
 
 
 def _md_plain_text(raw):
@@ -1595,6 +1708,37 @@ class Mirror:
         if _refresh:
             self._refresh_tokens([token])
 
+    def dump_section(self, page, out_file, heading=None, dump_all=False, keep_ids=False):
+        """Export draft-ready multi-line rich DocxXML for a section (or full doc) to a local file."""
+        if not dump_all and not heading:
+            sys.exit("dump-section 需要 heading 或 dump_all=True。")
+        _, entry = self._resolve_single_page(page)
+        doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "full")["document"]
+        rev = doc["revision_id"]
+        root_children = list(ET.fromstring(f"<root>{doc['content']}</root>"))
+        blocks = root_children[1:]
+
+        if dump_all:
+            target_blocks = root_children
+        else:
+            idx = next(
+                (i for i, b in enumerate(blocks) if HEADING.match(b.tag) and heading in "".join(b.itertext())),
+                None,
+            )
+            if idx is None:
+                sys.exit(f"未找到目标标题：{heading}")
+            end = find_section_end(blocks, idx, int(HEADING.match(blocks[idx].tag)[1]))
+            target_blocks = blocks[idx:end]
+
+        protected = find_protected_resources(target_blocks)
+        xml_text = format_draft_xml(target_blocks, keep_ids=keep_ids) + "\n"
+        atomic_write_text(Path(out_file), xml_text)
+        prot_note = f", 受保护资源={len(protected)}" if protected else ""
+        print(
+            f"已导出：{entry['path']} -> {out_file} "
+            f"(rev={rev}, blocks={len(target_blocks)}, lines={xml_text.count(chr(10))}{prot_note})"
+        )
+
     def upsert_table_row(self, page, key, cells, heading=None, expected_rev=None, force_latest=False, _refresh=True):
         """Update a matching table row (by first column text) or append a row while preserving colgroup and styles."""
         token, entry = self._resolve_single_page(page)
@@ -1771,6 +1915,19 @@ class Mirror:
                 )
                 if token not in dirty_tokens:
                     dirty_tokens.append(token)
+            elif op == "dump-section":
+                require_keys(idx, op, item, "doc", "out")
+                dump_all = bool(item.get("all", False))
+                heading = item.get("heading")
+                if not dump_all and not heading:
+                    sys.exit(f"batch 第 {idx + 1} 项 dump-section 需要 heading 或 all=true。")
+                self.dump_section(
+                    item["doc"],
+                    item["out"],
+                    heading=heading,
+                    dump_all=dump_all,
+                    keep_ids=bool(item.get("keep_ids", False)),
+                )
             elif op == "upsert-table-row":
                 require_keys(idx, op, item, "doc", "key")
                 cells = item.get("cells")
@@ -1810,13 +1967,24 @@ class Mirror:
                     no_user=bool(item.get("no_user", False)),
                 )
             elif op == "lint":
-                flush_dirty()
-                self.lint(
-                    only=[_doc_query(d) for d in (item.get("docs") or ())],
-                    scopes=item.get("scopes") or (),
-                    include_archive=bool(item.get("include_archive", False)),
-                    strict=bool(item.get("strict", False)),
-                )
+                if item.get("xml_files") is not None:
+                    xml_files = item.get("xml_files")
+                    if not isinstance(xml_files, list) or not xml_files:
+                        sys.exit(f"batch 第 {idx + 1} 项 lint 的 xml_files 必须是非空数组。")
+                    doc_hint = item.get("doc") or ""
+                    if doc_hint:
+                        matches = find(self.manifest["nodes"], _doc_query(doc_hint))
+                        if len(matches) == 1:
+                            doc_hint = matches[0][1]["path"]
+                    lint_xml_files(xml_files, page_hint=doc_hint, strict=bool(item.get("strict", False)))
+                else:
+                    flush_dirty()
+                    self.lint(
+                        only=[_doc_query(d) for d in (item.get("docs") or ())],
+                        scopes=item.get("scopes") or (),
+                        include_archive=bool(item.get("include_archive", False)),
+                        strict=bool(item.get("strict", False)),
+                    )
             else:
                 sys.exit(f"不支持的 batch op：{item['op']}")
         flush_dirty()
@@ -2118,6 +2286,14 @@ def main():
         "--allow-resource-drop", action="store_true", help="Allow replacing content containing protected resources."
     )
 
+    ds = sub.add_parser("dump-section", help="Export draft-ready multi-line rich DocxXML for a section (or full doc).")
+    ds.add_argument("--doc", required=True, help="Target page (token, URL, path or title).")
+    ds_group = ds.add_mutually_exclusive_group(required=True)
+    ds_group.add_argument("--heading", help="Target heading text to dump.")
+    ds_group.add_argument("--all", action="store_true", help="Dump entire document.")
+    ds.add_argument("--out", required=True, type=Path, help="Output file path (e.g. /tmp/sec.xml).")
+    ds.add_argument("--keep-ids", action="store_true", help="Keep block id and whiteboard token attributes.")
+
     ut = sub.add_parser("upsert-table-row", help="Update or append a row in a Feishu DocxXML table preserving styles.")
     ut.add_argument("--doc", required=True, help="Target page (token, URL, path or title).")
     ut.add_argument("--heading", help="Optional heading scoping which table to edit.")
@@ -2133,15 +2309,22 @@ def main():
             "--force-latest", action="store_true", help="Ignore the cached base when no revision is specified."
         )
 
-    lint_p = sub.add_parser("lint", help="Lint local cached Markdown pages against writing and scale rules.")
+    lint_p = sub.add_parser("lint", help="Lint local cached Markdown pages or draft DocxXML files.")
     lint_scope = lint_p.add_mutually_exclusive_group()
     lint_scope.add_argument(
-        "--doc", action="append", default=[], help="Lint specific pages (token, URL, path or title)."
+        "--doc", action="append", default=[], help="Lint specific pages (or provide page-path context for --xml-file)."
     )
     lint_scope.add_argument(
         "--scope", action="append", default=[], help="Lint pages matching this directory or path prefix."
     )
     lint_scope.add_argument("--all", action="store_true", help="Lint all cached non-archive docx pages (default).")
+    lint_p.add_argument(
+        "--xml-file",
+        action="append",
+        default=[],
+        type=Path,
+        help="Lint local draft DocxXML file(s) offline before writing (no network call).",
+    )
     lint_p.add_argument(
         "--include-archive", action="store_true", help="Include 历史归档/ and 论文/每日导读/2026-11/ cold archives."
     )
@@ -2185,6 +2368,13 @@ def main():
         )
         _print_archive_dry_run(meta)
         return
+    if args.command == "lint" and args.xml_file:
+        lint_xml_files(
+            args.xml_file,
+            page_hint=args.doc[0] if args.doc else "",
+            strict=args.strict,
+        )
+        return
 
     mirror = Mirror(json.loads(CONFIG.read_text(encoding="utf-8")), args.mirror)
     if args.command == "sync":
@@ -2204,6 +2394,14 @@ def main():
             allow_resource_drop=args.allow_resource_drop,
             expected_rev=args.revision_id,
             force_latest=args.force_latest,
+        )
+    elif args.command == "dump-section":
+        mirror.dump_section(
+            args.doc,
+            args.out,
+            heading=args.heading,
+            dump_all=args.all,
+            keep_ids=args.keep_ids,
         )
     elif args.command == "upsert-table-row":
         cells = json.loads(args.cells_json)
