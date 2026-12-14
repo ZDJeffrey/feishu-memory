@@ -431,8 +431,7 @@ def format_draft_xml(blocks, keep_ids=False):
         clone = copy.deepcopy(block)
         clone.tail = None
         for el in clone.iter():
-            if HEADING.match(el.tag):
-                el.attrib.pop("seq-marker", None)
+            el.attrib.pop("seq-marker", None)
             if not keep_ids:
                 el.attrib.pop("id", None)
                 if el.tag == "whiteboard" and el.get("type") == "mermaid":
