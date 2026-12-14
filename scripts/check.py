@@ -140,10 +140,13 @@ class InstallAndHooksChecks(unittest.TestCase):
         self.assertIn("feishu-memory-compact", json.loads((iso / ".gemini/config/hooks.json").read_text("utf-8")))
         self.assertEqual(json.loads((iso / ".codex/hooks.json").read_text("utf-8")), {})
 
-    def test_copy_includes_capacity_asset(self):
+    def test_copy_includes_html_assets(self):
         source = Path(install.__file__).resolve().parents[1]
         target = install.install_skill_dir(source, self.path / "copy", use_copy=True)
-        self.assertEqual((target / "assets/capacity.html").read_bytes(), (source / "assets/capacity.html").read_bytes())
+        for name in ("learning.html", "pipeline.html", "pool-lifetime.html", "sparse-kv.html"):
+            with self.subTest(asset=name):
+                asset = Path("assets") / name
+                self.assertEqual((target / asset).read_bytes(), (source / asset).read_bytes())
 
 
 class RelocationChecks(unittest.TestCase):

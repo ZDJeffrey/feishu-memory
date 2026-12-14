@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="固定选中 4 个 token，逐步查看分布、预取命中和串行补读如何改变稀疏 KV 的整页传输与消费等待。">
+<title>同选 4 个 token，为什么等得更久？</title>
+<style>
+* { box-sizing:border-box }
+:root {
+  color-scheme:light dark;
+  --bg:#f4f8fb; --paper:#fff; --ink:#172e45; --sub:#51687d; --line:#c7d7e1;
+  --x:#006456; --pale:#d6f4ea; --y:#204e98; --blue:#e0ebff;
+  --warn:#973714; --orange:#ffeadf; --focus:#c75610;
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    --bg:#101c29; --paper:#18293a; --ink:#e7eff8; --sub:#b3c6d8; --line:#40576c;
+    --x:#90eed4; --pale:#193f3f; --y:#b2ceff; --blue:#213f68;
+    --warn:#ffbd9f; --orange:#522e26; --focus:#ffa470;
+  }
+}
+body { margin:0; font:14px/1.55 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; color:var(--ink); font-variant-numeric:tabular-nums }
+main { padding:clamp(12px,3vw,24px); background:var(--bg); border:1px solid var(--line); border-radius:14px }
+header,.row,.transport,.buttons,.choices { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap }
+h1 { margin:0; font-size:clamp(18px,3vw,23px); line-height:1.35 }
+small,footer,.key,.label { color:var(--sub); font-size:12px }
+p { margin:9px 0 14px }
+button { padding:7px 11px; border:1px solid var(--line); border-radius:7px; color:var(--ink); font:inherit; font-size:13px; font-weight:650; background:var(--paper); cursor:pointer }
+button:hover:enabled { border-color:var(--x) }
+button:focus-visible { outline:3px solid var(--focus); outline-offset:1px }
+button:disabled { opacity:.45; cursor:default }
+[aria-pressed=true],#next { background:var(--ink); border-color:var(--ink); color:var(--paper) }
+.choices { gap:12px }
+.group { display:flex; align-items:center; gap:4px; flex:1 0 auto }
+.group span { margin-right:4px; font-size:13px; font-weight:600 }
+.group button { flex:auto }
+figure { margin:14px 0; padding:16px; background:var(--paper); border:1px solid var(--line); border-radius:12px }
+#pages { display:grid; grid-template-columns:repeat(8,1fr); gap:5px; margin:11px 0 6px }
+.page { padding:6px 2px; border:1px solid var(--line); border-radius:7px; text-align:center; font-size:12px; color:var(--sub) }
+.page.selected { color:var(--x); background:var(--pale); border-color:var(--x); font-weight:700 }
+.tokens { display:grid; grid-template-columns:repeat(2,1fr); gap:3px; margin:5px auto 1px; width:80%; max-width:41px }
+.tokens i { border:1px solid var(--sub); height:10px; border-radius:2px; background:var(--paper) }
+.tokens .hit { border-color:var(--x); background:var(--x) }
+#mapping { color:var(--x); font-weight:650; font-size:13px }
+.divider { border-top:1px solid var(--line); margin:14px 0 }
+#timing { color:var(--y) }
+.plot { margin:6px 10px 0 0; display:grid; grid-template-columns:58px minmax(0,1fr); align-items:center; gap:6px 2px }
+#ticks,.lane { position:relative; height:30px }
+#ticks span { position:absolute; transform:translateX(-50%); font-size:12px; top:4px; color:var(--sub) }
+#ticks .now { border-radius:50%; width:22px; text-align:center; line-height:22px; background:var(--ink); color:var(--paper); font-weight:700 }
+#ticks .demand { color:var(--warn); font-weight:700 }
+.lane { display:grid; grid-template-columns:repeat(7,1fr); background:var(--bg); border-radius:5px }
+.lane span { display:grid; place-items:center; box-shadow:inset 0 0 0 1px var(--paper); border-radius:5px; font-size:12px; font-weight:650; white-space:nowrap }
+.idle { color:var(--sub) }
+.move { background:var(--blue); color:var(--y) }
+.wrong,.wait { background:var(--orange); color:var(--warn) }
+.ready { background:var(--pale); color:var(--x) }
+.lane .active { outline:2px solid var(--ink); outline-offset:-2px }
+.lane .future { background-color:var(--bg); border:1px dashed currentColor }
+#dma::after,#dma::before { content:""; position:absolute; top:-4px; height:74px; pointer-events:none; z-index:1 }
+#dma::before { left:calc(300% / 7); border-left:2px dashed var(--warn) }
+#dma::after { left:var(--cursor); border-left:2px solid var(--ink) }
+#dma.at-demand::after { display:none }
+.key { margin-top:9px }
+.transport { margin:12px 0 }
+#clock { font-weight:750; font-size:16px }
+.state { padding:12px 14px; background:var(--paper); border-radius:10px; border:1px solid var(--line) }
+.facts { display:flex; flex-wrap:wrap; gap:5px 20px; font-size:13px }
+.facts b { margin-left:6px }
+#explain { display:block; margin-top:9px; padding-top:9px; border-top:1px solid var(--line); color:var(--x); font-weight:600 }
+#explain.warn { color:var(--warn) }
+footer { margin-top:12px; line-height:1.65 }
+@media(max-width:530px) {
+  body { font-size:13px }
+  figure { padding:11px 8px }
+  button { font-size:12px; padding:8px 6px }
+  .choices,.buttons { gap:6px }
+  .group { flex-basis:100% }
+  #pages { gap:3px }
+  .page { font-size:11px; padding:4px 1px }
+  .tokens { gap:2px; width:88% }
+  .tokens i { height:8px }
+  .plot { grid-template-columns:39px minmax(0,1fr); margin-right:6px }
+  .lane span,.label { font-size:11px }
+  .state { padding:10px }
+  .facts { gap:5px 13px; font-size:12px }
+  .row { gap:3px 8px }
+  .key,footer { font-size:11px }
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1>同选 4 个 token，为什么等得更久？</h1><small>稀疏 KV · 教学模型</small></header>
+<p>每页装 4 个 token。只用其中 1 个，也要搬完整页。切换分布和预取策略，观察消费者在 t = 3 还缺哪些页。</p>
+<noscript>启用 JavaScript 后可逐步查看搬运与补读。</noscript>
+<div id="app" hidden>
+  <div class="choices">
+    <div class="group" role="group" aria-label="选中 token 的分布"><span>分布</span><button data-layout="packed">集中</button><button data-layout="spread">分散</button></div>
+    <div class="group" role="group" aria-label="搬运策略"><span>策略</span><button data-mode="demand">按需</button><button data-mode="exact">预测准确</button><button data-mode="miss">错一页</button></div>
+  </div>
+  <figure>
+    <div class="row"><b>实际选中 4 / 32 个 token</b><small>实心格为选中位置</small></div>
+    <div id="pages"></div>
+    <div id="mapping"></div>
+    <div class="divider"></div>
+    <div class="row"><b>串行搬运</b><b id="timing"></b></div>
+    <div class="plot">
+      <span class="label">时间</span><div id="ticks"></div>
+      <span class="label">DMA</span><div id="dma" class="lane"></div>
+      <span class="label">消费</span><div id="consumer" class="lane"></div>
+    </div>
+    <div class="key">竖虚线标出需求确定时刻 t = 3。虚框为后续传输，粗框为当前传输。</div>
+  </figure>
+  <div class="transport">
+    <div class="buttons"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">从头开始</button></div>
+    <span id="clock"></span>
+  </div>
+  <div class="state" role="status" aria-atomic="true">
+    <div class="facts">
+      <span>HBM 已到<b id="arrived"></b></span><span>传输中<b id="moving"></b></span><span>仍缺<b id="missing"></b></span>
+    </div>
+    <span id="explain"></span>
+  </div>
+</div>
+<footer>时间以搬运 1 页为单位。HBM 初始为空，不驱逐。DMA 每次只传 1 页，开始后传完才让出链路。t = 3 恰好到达的页计为已到。需求确定且所需页全部到达后才可消费。</footer>
+</main>
+<script>
+(() => {
+  const get = id => document.getElementById(id);
+  const demand = 3;
+  let layout = 'spread', mode = 'miss', time = demand;
+  let needed, jobs, ready;
+  function add(parent, tag, style, text = '') {
+    const node = document.createElement(tag);
+    node.className = style;
+    node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  function plan() {
+    const tokens = layout === 'packed' ? [0,1,2,3] : [0,8,16,24];
+    needed = [...new Set(tokens.map(token => Math.floor(token / 4)))];
+    const predicted = mode === 'demand' ? [] : needed.slice();
+    if (mode === 'miss') predicted[predicted.length - 1] = 7;
+    jobs = predicted.map((page, start) => ({page, start}));
+    let start = Math.max(demand, jobs.length);
+    for (const page of needed) {
+      if (!predicted.includes(page)) jobs.push({page, start:start++});
+    }
+    ready = Math.max(demand, jobs[jobs.length - 1].start + 1);
+    get('pages').replaceChildren();
+    for (let i = 0; i < 8; i++) {
+      const card = add(get('pages'), 'div', needed.includes(i) ? 'page selected' : 'page', 'P' + i);
+      const cells = add(card, 'div', 'tokens');
+      for (let j = 0; j < 4; j++) add(cells, 'i', tokens.includes(4 * i + j) ? 'hit' : '');
+    }
+    get('mapping').textContent = '需要 ' + needed.length + ' 页 · ' + names(needed) + '　实际搬运 ' + jobs.length + ' 页';
+    get('timing').textContent = '等待 ' + (ready - demand) + ' · t = ' + ready + ' 可消费';
+    for (const button of document.querySelectorAll('[data-layout],[data-mode]')) {
+      button.setAttribute('aria-pressed', button.dataset.layout === layout || button.dataset.mode === mode);
+    }
+    get('consumer').replaceChildren();
+    function phase(span, style, label) {
+      if (span) add(get('consumer'), 'span', style, label).style.gridColumn = 'span ' + span;
+    }
+    phase(demand, 'idle', '需求未定');
+    phase(ready - demand, 'wait', '等 ' + (ready - demand));
+    phase(7 - ready, 'ready', '可消费');
+    show(time);
+  }
+  function names(pages) { return pages.map(p => 'P' + p).join(' · ') || '无'; }
+  function show(t) {
+    time = t;
+    const arrived = jobs.filter(job => job.start + 1 <= t).map(job => job.page);
+    const missing = needed.filter(page => !arrived.includes(page));
+    const moving = jobs.find(job => job.start === t);
+    const dma = get('dma');
+    dma.replaceChildren();
+    dma.style.setProperty('--cursor', (100 * t / 7) + '%');
+    dma.classList.toggle('at-demand', t === demand);
+    get('ticks').replaceChildren();
+    for (let i = 0; i <= 7; i++) {
+      const tick = add(get('ticks'), 'span', i === t ? 'now' : i === demand ? 'demand' : '', i);
+      tick.style.left = (100 * i / 7) + '%';
+    }
+    for (const {page, start} of jobs) {
+      const color = page === 7 ? 'wrong' : 'move';
+      const state = start < t ? '' : start === t ? ' active' : ' future';
+      add(dma, 'span', color + state, 'P' + page).style.gridColumn = start + 1;
+    }
+    get('clock').textContent = 't = ' + t;
+    get('prev').disabled = get('reset').disabled = t === 0;
+    get('next').disabled = t === 7;
+    get('arrived').textContent = names(arrived);
+    get('moving').textContent = moving ? 'P' + moving.page : '无';
+    get('missing').textContent = t < demand ? '需求未定' : names(missing);
+    const reason = get('explain');
+    reason.className = t >= demand && missing.length ? 'warn' : '';
+    if (t < demand) {
+      reason.textContent = mode === 'demand' ? '尚未确定所需页，按需策略让 DMA 空闲。' :
+        moving ? 'DMA 正按预测搬运 P' + moving.page + '，到 t = 3 才知道是否选对。' : '预测页已经到达，仍需等到 t = 3 确认需求。';
+    } else if (!missing.length) {
+      reason.textContent = '已可消费。' + (mode === 'miss' ? 'P7 未被使用，补读的 P' + needed[needed.length - 1] + ' 已到达。' :
+        ready === demand ? '需求确定时，所需页已全部到达。' : '最后一页在 t = ' + ready + ' 到达。');
+    } else if (mode === 'miss') {
+      const page = 'P' + missing[0];
+      reason.textContent = moving.page === 7 ? '刚到达的 P4 已计入。错选的 P7 占用链路到 t = 4，' + page + ' 只能等它传完再补读。' :
+        'P7 不在所需页中。链路已空出，正在补读 ' + page + '，消费者还需等 1 个时间单位。';
+    } else {
+      reason.textContent = (mode === 'exact' ? 'P4 已在 t = 3 到达，预测全对仍需等最后一页。' : '需求确定后才开始搬运。') +
+        '还需等 ' + (ready - t) + ' 个时间单位。';
+    }
+  }
+  for (const button of document.querySelectorAll('[data-layout],[data-mode]')) {
+    button.onclick = () => {
+      if (button.dataset.layout) layout = button.dataset.layout;
+      else mode = button.dataset.mode;
+      plan();
+    };
+  }
+  get('prev').onclick = () => show(time - 1);
+  get('next').onclick = () => show(time + 1);
+  get('reset').onclick = () => show(0);
+  plan();
+  get('app').hidden = false;
+})();
+</script>
+</body>
+</html>

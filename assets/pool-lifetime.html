@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="逐步重放共享显存的读写顺序，观察最后一次读取如何决定地址何时可以复用。">
+<title>同一地址何时可以复用？</title>
+<style>
+* { box-sizing:border-box }
+:root {
+  color-scheme:light dark;
+  --bg:#f5f8fb; --paper:#fff; --ink:#192f46; --sub:#53687a; --line:#cedbe4;
+  --x:#006559; --x-bg:#d4f2e9; --y:#27549b; --y-bg:#e0ebff;
+  --bad:#a33718; --bad-bg:#ffeadf; --focus:#b64e0d;
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    --bg:#101c29; --paper:#18293a; --ink:#e7eff8; --sub:#aec2d5; --line:#3b5268;
+    --x:#8cebd0; --x-bg:#193f3f; --y:#b2ceff; --y-bg:#213f68;
+    --bad:#ffb89c; --bad-bg:#522e26; --focus:#ffb573;
+  }
+}
+body { margin:0; font:14px/1.55 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; color:var(--ink) }
+main { padding:clamp(12px,3vw,24px); background:var(--bg); border:1px solid var(--line); border-radius:14px }
+header,.transport,.actions,.details { display:flex; flex-wrap:wrap; align-items:center; gap:8px; justify-content:space-between }
+h1 { margin:0; font-size:clamp(19px,3vw,23px); line-height:1.3 }
+small,footer,.hint,.label { color:var(--sub); font-size:12px }
+p { margin:10px 0 16px }
+button { color:inherit; font:inherit; font-weight:650; font-size:13px; cursor:pointer; border:1px solid var(--line); background:var(--paper); padding:8px 12px; border-radius:8px }
+button:hover:enabled { border-color:var(--x) }
+button:focus-visible { outline:3px solid var(--focus); outline-offset:2px }
+button:disabled { opacity:.45; cursor:default }
+.choices { display:grid; grid-template-columns:repeat(3,1fr); gap:6px }
+.choices button { padding:9px 2px }
+[aria-pressed=true],#next { background:var(--ink); color:var(--paper); border-color:var(--ink) }
+figure { margin:12px 0; padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--paper) }
+figcaption { margin-bottom:12px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px }
+#chart { display:grid; grid-template-columns:68px repeat(var(--count),minmax(0,1fr)); gap:4px; font-variant-numeric:tabular-nums }
+.column { display:grid; gap:6px; align-content:start; padding:4px 0; border-radius:8px }
+.column.current { outline:2px solid var(--ink); outline-offset:0 }
+.event { border:1px solid transparent; background:var(--bg); padding:4px 0; font-size:13px; line-height:1.4 }
+.event span { display:block; font-size:11px; color:var(--sub); font-weight:500 }
+.current .event { background:var(--ink); color:var(--paper) }
+.current .event span { color:inherit }
+.label,.cell { height:34px; display:flex; align-items:center }
+.label:first-child { height:calc(24px * 1.4 + 10px) }
+.cell { justify-content:center; font-size:13px; font-weight:650; background:var(--bg); color:var(--sub); border-radius:4px }
+.future { border:1px dashed var(--line); background:none }
+.x,.y,.bad { color:var(--x); background:var(--x-bg) }
+.y { color:var(--y); background:var(--y-bg) }
+.bad { color:var(--bad); background:var(--bad-bg) }
+.details { gap:3px 14px; border-top:1px solid var(--line); margin-top:12px; padding-top:10px; font-size:13px }
+#status { padding:12px 14px; border-radius:8px; margin:12px 0; border-left:4px solid currentColor }
+#reason { font-size:13px; display:block; margin-top:2px }
+#step { font-size:13px; font-variant-numeric:tabular-nums }
+footer { margin-top:14px; line-height:1.65 }
+@media(max-width:450px) {
+  body { font-size:13px }
+  figure { padding:10px 7px }
+  #chart { grid-template-columns:49px repeat(var(--count),minmax(0,1fr)) }
+  .label,.cell,.event { font-size:11px }
+  .label:first-child { height:calc(22px * 1.4 + 10px) }
+  button { font-size:12px; padding:9px 8px }
+  .choices,.actions { gap:4px }
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1>同一地址何时可以复用？</h1><small>教学模型 · 串行重放</small></header>
+<p>假设捕获时 X 用完后，分配器将其地址 <b>0x1000</b> 分给了 Y。重放时，消费者需要读到 A 写入的 X。</p>
+<noscript>请启用 JavaScript 逐步重放。若 B 在消费者读完前覆盖原址，消费者就会读到 Y。</noscript>
+<div id="app" hidden>
+  <div class="choices" role="group" aria-label="选择重放顺序">
+    <button data-plan="early">提前覆盖</button>
+    <button data-plan="ordered">先读再写</button>
+    <button data-plan="saved">保留副本</button>
+  </div>
+  <figure>
+    <figcaption><b>每步结束后的状态</b><span class="hint">点击事件跳转 →</span></figcaption>
+    <div id="chart"></div>
+    <div class="details"><span>原址最后读者　<b id="reader"></b></span><span>消费者期望　<b id="expected"></b></span></div>
+  </figure>
+  <div class="transport">
+    <div class="actions"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">从头开始</button></div>
+    <span id="step"></span>
+  </div>
+  <div id="status" role="status" aria-atomic="true"><strong id="result"></strong><span id="reason"></span></div>
+</div>
+<footer>共享 Pool 只提供复用机会，X 和 Y 未必同址。图中各步串行执行。跨流时要建立依赖，让 B 在原址的最后一次读取完成后才开始写。若读写并发冲突，读值就无法预测。</footer>
+</main>
+<script id="pool-data" type="application/json">{"x":7,"y":9}</script>
+<script>
+(() => {
+  const get = id => document.getElementById(id);
+  const {x, y} = JSON.parse(get('pool-data').textContent);
+  const plans = {
+    early: ['write', 'reuse', 'read'],
+    ordered: ['write', 'read', 'reuse'],
+    saved: ['write', 'copy', 'reuse', 'readCopy']
+  };
+  const labels = {write:'A 写 X', reuse:'B 写 Y', read:'读 X', copy:'复制 X', readCopy:'读副本'};
+  let plan = plans.early, step = 1;
+  function replay(events) {
+    const states = [];
+    let value, copy, read, live = true, lost = false;
+    for (const event of events) {
+      if (event === 'write') value = x;
+      if (event === 'copy') { copy = value; live = false; }
+      if (event === 'reuse') { lost = live; value = y; }
+      if (event === 'read') { read = value; live = false; }
+      if (event === 'readCopy') read = copy;
+      states.push({event, value, copy, read, live, lost});
+    }
+    return states;
+  }
+  function add(parent, tag, text, style) {
+    const item = document.createElement(tag);
+    item.textContent = text;
+    item.className = style;
+    parent.append(item);
+    return item;
+  }
+  function schedule() {
+    const chart = get('chart');
+    chart.replaceChildren();
+    chart.style.setProperty('--count', plan.length);
+    const axis = add(chart, 'div', '', 'column');
+    const rows = ['事件', '0x1000', '原址 X', '消费者'];
+    if (plan.includes('copy')) rows.splice(3, 0, '0x2000');
+    for (const label of rows) add(axis, 'span', label, 'label');
+    for (const [i, event] of plan.entries()) {
+      const column = add(chart, 'div', '', 'column');
+      const button = add(column, 'button', labels[event], 'event');
+      button.prepend(document.createElement('span'));
+      button.firstChild.textContent = '0' + (i + 1);
+      button.onclick = () => show(i + 1);
+      rows.slice(1).forEach(() => add(column, 'span', '', 'cell'));
+    }
+    get('reader').textContent = plan.includes('copy') ? '复制操作' : '消费者';
+    for (const button of document.querySelectorAll('[data-plan]')) {
+      button.setAttribute('aria-pressed', plans[button.dataset.plan] === plan);
+    }
+  }
+  function show(position) {
+    step = position;
+    const history = replay(plan.slice(0, step));
+    document.querySelectorAll('.event').forEach((button, i) => {
+      const state = history[i];
+      const column = button.parentElement;
+      column.classList.toggle('current', i + 1 === step);
+      button.setAttribute('aria-current', i + 1 === step ? 'step' : 'false');
+      const cells = column.querySelectorAll('.cell');
+      for (const cell of cells) { cell.textContent = ''; cell.className = 'cell future'; }
+      if (!state) return;
+      const {value, live, lost, copy, read} = state;
+      const fields = [
+        [value === x ? 'X · ' + x : 'Y · ' + y, value === x ? 'x' : 'y'],
+        lost ? ['被覆盖', 'bad'] : live ? ['存活', 'x'] : ['已读完', ''],
+        read === undefined ? ['待读', ''] : ['读到 ' + read, lost ? 'bad' : 'x']
+      ];
+      if (plan.includes('copy')) fields.splice(2, 0, copy === undefined ? ['—', ''] : ['副本 ' + copy, 'x']);
+      fields.forEach(([label, style], j) => { cells[j].textContent = label; cells[j].className = 'cell ' + style; });
+    });
+    get('step').textContent = '第 ' + step + ' / ' + plan.length + ' 步';
+    get('prev').disabled = step === 0;
+    get('reset').disabled = step === 0;
+    get('next').disabled = step === plan.length;
+    const state = history[step - 1];
+    const message = {
+      write:['原址还不能复用', 'A 已写入 X = ' + x + '。等' + get('reader').textContent + '读完原址，B 才能写入。'],
+      copy:['原址可以复用', '复制已完成。副本保存在独立地址 0x2000，消费者将改读副本。'],
+      reuse:state?.lost ? ['覆盖过早', '消费者还要读原址，但 B 已将 ' + x + ' 改写成 ' + y + '。'] :
+        ['安全复用', state?.copy !== undefined ? 'B 写入原址，副本仍为 ' + x + '。' : '消费者已经读到 ' + x + '，B 写入 Y 不影响结果。'],
+      read:state?.lost ? ['误读了 Y = ' + y, '消费者按原地址取值，读到的是 B 写入的内容。'] :
+        ['读到 X = ' + x + '，原址可以复用', 'X 的最后一次读取已完成。即使原址仍留着 ' + x + '，B 也可以写入。'],
+      readCopy:['从副本读到 ' + x, '消费者读取 0x2000，原址已被 Y 复用。']
+    };
+    get('status').className = state?.lost ? 'bad' : 'x';
+    [get('result').textContent, get('reason').textContent] = step ? message[state.event] :
+      ['等待 A 写入', '0x1000 尚未写入本轮的 X。点击下一步开始。'];
+  }
+  for (const button of document.querySelectorAll('[data-plan]')) {
+    button.onclick = () => {
+      const end = step === plan.length;
+      plan = plans[button.dataset.plan];
+      schedule();
+      show(end ? plan.length : step);
+    };
+  }
+  get('prev').onclick = () => show(step - 1);
+  get('next').onclick = () => show(step + 1);
+  get('reset').onclick = () => show(0);
+  get('expected').textContent = 'X = ' + x;
+  schedule();
+  show(step);
+  get('app').hidden = false;
+})();
+</script>
+</body>
+</html>
