@@ -16,7 +16,7 @@ cd feishu-memory
 python3 scripts/install.py
 ```
 
-`install.py` 默认将 Codex、Antigravity 与 Claude Code 的技能目录通过符号链接指向当前本地克隆仓库（支持 `--copy` 回退复制模式），并幂等注册 Fail-Open 上下文压缩恢复 Hook（支持 `--no-hooks` 跳过、`--uninstall-hooks` 一键卸载），不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。使用时在对话中显式引入 `/feishu-memory` 或 `$feishu-memory`。
+`install.py` 默认将 Codex、Antigravity 与 Claude Code 的技能目录通过符号链接指向当前本地克隆仓库（支持 `--copy` 回退复制模式），幂等注册 Fail-Open 上下文压缩恢复 Hook（支持 `--no-hooks` 跳过、`--uninstall-hooks` 一键卸载），并在 `~/.codex/rules/feishu-memory.rules` 安装 `lark-cli` 与 `mirror.py` 的 `execpolicy` 免审放行规则（支持 `--no-rules` 跳过；消除沙箱提权触发的 `codex-auto-review` Guardian 模型税），不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。使用时在对话中显式引入 `/feishu-memory` 或 `$feishu-memory`。
 
 ### 迁移已安装的 Git 源目录
 
@@ -29,7 +29,7 @@ python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory"
 python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory" --apply
 ```
 
-默认只预检。确认列出的源、目标、软链接和 Hook 后再带 `--apply` 执行。迁移要求单工作树、工作区干净、同一文件系统、目标父目录存在且目标未被占用。它会保留原路径作为软链接，更新已有的 Codex、Antigravity 和 Claude Code 入口与匹配的 Hook 命令。未安装的平台保持原样。请暂停同时修改这些配置的任务。迁移后可用 `git -C "$HOME/Documents/feishu-memory" status -sb` 核对。
+默认只预检。确认列出的源、目标、软链接、Hook 和 Codex 规则文件后再带 `--apply` 执行。迁移要求单工作树、工作区干净、同一文件系统、目标父目录存在且目标未被占用。它会保留原路径作为软链接，原子更新已有的 Codex、Antigravity 和 Claude Code 入口、匹配的 Hook 命令及 `~/.codex/rules/feishu-memory.rules`。未安装的平台保持原样。请暂停同时修改这些配置的任务。迁移后可用 `git -C "$HOME/Documents/feishu-memory" status -sb` 核对。
 
 软链接只解决共享路径。宿主仍需对实际目标目录有写权限。维护源码时把目标目录作为可写项目打开。飞书授权凭据与缓存目录另行管理。
 
@@ -38,7 +38,7 @@ python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory" --apply
 1. **首次配置**：按 [首次配置](references/setup.md) 安装 `lark-cli`、绑定 App ID 并完成浏览器授权，自动连接“知识与协作入口”并写入 `~/.config/feishu-memory/config.json`。
 2. **秒级启动与多机同步**：主 Agent 运行 `python3 scripts/mirror.py sync`，并行同步目录元数据、更新核心规范页、生成本地 `TREE.md`，并按 24 小时周期执行非阻塞 Git 快进更新与 `lark-cli` 被动版本感知；进入具体项目时运行 `mirror.py pull --scope <目录>` 懒加载目标子树。
 3. **压缩后按需重装**：仅在启用过 `feishu-memory` 的会话发生上下文压缩后，Fail-Open Hook 自动注入一次最近访问文档清单，引导 Agent 按当前阶段按需重读必要飞书规范并丢弃过期上下文。
-4. **原子富 XML 写回与软硬分级门禁**：主 Agent 掌控散文叙事与信息架构，调用 `mirror.py write-section` 或 `mirror.py upsert-table-row` 单步完成基准版本校验、Mermaid `.mmd` 自动抽离、原生资源保护与分级质量门禁（**L0 硬拦截**仅阻断资源误毁、截断残句与 >750 逻辑行极端失控；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与常规篇幅偏长而不卡死正常写入）。
+4. **原子/批量富 XML 写回、零重定向透传与软硬分级门禁**：主 Agent 掌控散文叙事与信息架构，单页调用 `mirror.py write-section` / `upsert-table-row`，多页联动调用 `mirror.py batch --spec-file /tmp/ops.json`（单回合执行并合并刷新缓存），原始 CLI 落盘调用 `mirror.py raw --out /tmp/res.json -- <args>`（避免 Shell `>` 重定向破坏 Codex `prefix_rule` 匹配）。写前内置分级门禁：**L0 硬拦截**仅阻断资源误毁、截断残句与 >750 逻辑行极端失控；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与常规篇幅偏长而不卡死正常写入。
 5. **受众三分流、会话归档与自动自愈**：按[学习与知识归纳](references/learning.md)将技术博客/系统设计人读正文、Base/Sheets 共享事实与 Agent 续接记忆解耦；发出“收尾至飞书中”口令时由 `mirror.py archive-session` 确定性脱敏归档会话至私有云盘 `Agent Sessions`，配合 `list-sessions` 与 `mirror.py lint --all` 支撑周一零点无人工介入知识库收敛自愈。
 6. **安全红线**：永久物理删除无备份节点、跨项目搬移根目录树、修改对外分享权限及写入记忆 Wiki 与 `Agent Sessions` 之外的位置前必须取得用户确认。
 

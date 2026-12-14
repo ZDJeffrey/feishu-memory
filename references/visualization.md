@@ -58,4 +58,4 @@ lark-cli sheets +chart-create-basic --as user --spreadsheet-token "$BOOK" --shee
 
 1. **数值**。用独立计算复核关键点、极值、缺测和边界。运行 `+formula-verify`、`+cells-get --include value,formula`，检查截断、分页、警告及 partial。注意格式化文本与原始数值的差异。用 `+chart-list` 核对图源、系列方向和锚点，必要时用 `+cond-format-result-get` 检查命中单元格。
 2. **交互**。教学模型核对每条路径首次分叉与结束状态。测试回退、跳转、复位与从头重放的一致性。共享表仅在已授权区域验证，记录原设置，核对来源、标签和目标值，确认无人并发修改后恢复并回读。
-3. **视觉与维护**。在实际飞书页面检查默认缩放、窄屏、深浅主题下的文字、图例、遮挡、裁切、按钮和源链接。未能检查的客户端如实说明。更新关联索引行、刷新单页缓存。交付时给用户入口、一个可复现操作、更新方式和已知限制。
+3. **低开销视觉与维护验收**：画板排版使用 `mirror.py raw -- whiteboard +export --whiteboard-token TOKEN --output-type preview --output /tmp/wb.png` + `sips -Z 760` + `view_image` 核验（单图约 `1.5k` Token），离线 HTML5 组件在本地用 Headless Chrome 截图与 DOM 断言脚本核验深浅主题与窄屏裁切；**严禁为常规图示/交互验收调用 CUA 浏览器 `getState()` / `getTab()` 拉取飞书在线网页全量 Accessibility Tree**（单步倾泻 `9k–12k` Token）。更新关联索引行并刷新单页缓存，交付时给出入口、可复现操作与更新方式。

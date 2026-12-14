@@ -5,19 +5,25 @@ import argparse
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 HOOK_NAME = "feishu-memory-compact"
 HOOK_MARKER = "compact_hook.py"
+RULES_FILENAME = "feishu-memory.rules"
+
+
+def atomic_write_text(path, content, backup=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if backup and path.exists() and path.stat().st_size > 0:
+        shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+    tmp = path.parent / f"{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def atomic_write_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.stat().st_size > 0:
-        shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-    tmp = path.parent / f"{path.name}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", backup=True)
 
 
 def install_skill_dir(source, target, use_copy=False):
@@ -109,6 +115,71 @@ def update_codex_or_claude_hooks(config_path, script_path, platform, remove=Fals
     return True
 
 
+def render_codex_rules(source, codex_home):
+    """Render Codex execpolicy allowlist rules for lark-cli and mirror.py."""
+    lark_bins = ["lark-cli"]
+    which_lark = shutil.which("lark-cli")
+    if which_lark:
+        lark_bins.append(which_lark)
+    for candidate in sorted(Path.home().glob(".nvm/versions/node/*/bin/lark-cli"), reverse=True):
+        if candidate.exists():
+            lark_bins.append(str(candidate))
+    lark_bins = list(dict.fromkeys(lark_bins))
+    lark_pat = json.dumps(lark_bins[0] if len(lark_bins) == 1 else lark_bins)
+
+    py_bins = ["python3", "python", "/usr/bin/python3"]
+    if sys.executable:
+        py_bins.append(sys.executable)
+    py_bins = list(dict.fromkeys(py_bins))
+
+    mirror_src = str(source / "scripts/mirror.py")
+    mirror_paths = list(
+        dict.fromkeys(
+            [
+                mirror_src,
+                str(codex_home / "skills/feishu-memory/scripts/mirror.py"),
+                "scripts/mirror.py",
+                "./scripts/mirror.py",
+            ]
+        )
+    )
+
+    return "\n".join(
+        [
+            "# Managed by feishu-memory/scripts/install.py",
+            "prefix_rule(",
+            f"    pattern=[{lark_pat}],",
+            '    decision="allow",',
+            '    justification="Allow lark-cli Feishu operations using local keychain auth",',
+            "    match=[",
+            '        "lark-cli auth status",',
+            '        "lark-cli --profile agent-memory wiki +node-list",',
+            "    ],",
+            ")",
+            "prefix_rule(",
+            f"    pattern=[{json.dumps(py_bins)}, {json.dumps(mirror_paths)}],",
+            '    decision="allow",',
+            '    justification="Allow feishu-memory mirror.py atomic and batch operations",',
+            "    match=[",
+            '        "python3 scripts/mirror.py sync",',
+            f"        {json.dumps(['python3', mirror_src, 'lint', '--all'])},",
+            "    ],",
+            ")",
+            "",
+        ]
+    )
+
+
+def update_codex_rules(rules_path, source, codex_home, remove=False):
+    if remove:
+        if not rules_path.exists() and not rules_path.is_symlink():
+            return False
+        rules_path.unlink()
+        return True
+    atomic_write_text(rules_path, render_codex_rules(source, codex_home))
+    return True
+
+
 def resolve_agy_skill_target(gemini_config):
     migrated = gemini_config / "plugins/migrated-settings/skills/feishu-memory"
     if migrated.exists() or migrated.is_symlink():
@@ -123,6 +194,7 @@ def main():
     parser.add_argument("--claude-home", type=Path, help="Claude Code home directory (default ~/.claude).")
     parser.add_argument("--copy", action="store_true", help="Copy files instead of symlinking to this repository.")
     parser.add_argument("--no-hooks", action="store_true", help="Skip registering post-compaction hooks.")
+    parser.add_argument("--no-rules", action="store_true", help="Skip installing host command allowlist rules.")
     parser.add_argument("--uninstall-hooks", action="store_true", help="Remove feishu-memory post-compaction hooks.")
     args = parser.parse_args()
 
@@ -155,6 +227,11 @@ def main():
                 "Codex",
             ),
             (
+                install_codex,
+                lambda: update_codex_rules(codex_home / "rules" / RULES_FILENAME, source, codex_home, remove=True),
+                "Codex rules",
+            ),
+            (
                 install_claude,
                 lambda: update_codex_or_claude_hooks(claude_home / "settings.json", script_path, "claude", remove=True),
                 "Claude",
@@ -183,6 +260,9 @@ def main():
             update_agy_hooks(gemini_config / "hooks.json", script_path)
         if install_claude:
             update_codex_or_claude_hooks(claude_home / "settings.json", script_path, "claude")
+
+    if install_codex and not args.no_rules:
+        update_codex_rules(codex_home / "rules" / RULES_FILENAME, source, codex_home)
 
 
 if __name__ == "__main__":

@@ -123,29 +123,46 @@ def atomic_write_text(path, content):
     os.replace(tmp, path)
 
 
+def _cli_error_message(data):
+    err_obj = data.get("error")
+    return str(err_obj.get("message", data) if isinstance(err_obj, dict) else (err_obj or data))
+
+
 class Cli:
     def __init__(self, profile):
         self.profile = profile
         self.update_notice = None
 
-    def __call__(self, *args, cwd=None):
-        cmd = ["lark-cli", "--profile", self.profile, *args, "--as", "user"]
+    def _run(self, cmd, cwd=None):
         for attempt in range(5):
             proc = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+            text = proc.stdout or proc.stderr
+            data = None
             try:
-                data = json.loads(proc.stdout or proc.stderr)
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    data = parsed
             except json.JSONDecodeError:
-                sys.exit(f"lark-cli {' '.join(args[:2])}: {proc.stderr.strip() or proc.stdout.strip()}")
-            notice = data.get("_notice", {}).get("update")
-            if isinstance(notice, dict):
-                self.update_notice = notice
-            if data.get("ok"):
-                return data["data"]
-            message = str(data.get("error", {}).get("message", data))
-            if "frequency limit" not in message:
-                break
-            time.sleep(2**attempt)
-        sys.exit(f"lark-cli {' '.join(args[:2])}: {message}")
+                pass
+            if data is not None:
+                notice = data.get("_notice", {}).get("update")
+                if isinstance(notice, dict):
+                    self.update_notice = notice
+                if not data.get("ok"):
+                    message = _cli_error_message(data)
+                    if "frequency limit" in message and attempt < 4:
+                        time.sleep(2**attempt)
+                        continue
+            return proc, data
+
+    def __call__(self, *args, cwd=None):
+        cmd = ["lark-cli", "--profile", self.profile, *args, "--as", "user"]
+        proc, data = self._run(cmd, cwd=cwd)
+        if data is None:
+            sys.exit(f"lark-cli {' '.join(args[:2])}: {proc.stderr.strip() or proc.stdout.strip()}")
+        if data.get("ok"):
+            return data["data"]
+        sys.exit(f"lark-cli {' '.join(args[:2])}: {_cli_error_message(data)}")
 
 
 def check_updates_fail_open(cache_root, cli_notice, force=False, repo_root=REPO_ROOT):
@@ -1266,7 +1283,7 @@ class Mirror:
             existed = target.exists()
             old_text = strip_header(target.read_text(encoding="utf-8")) if existed else ""
             entry["revision"] = rev
-            entry["cached_modified"] = entry["modified"]
+            entry["cached_modified"] = entry.get("modified", "")
             atomic_write_text(target, header(entry, token, self.base) + body)
             report.append(("changed" if existed else "new", entry["path"], old_text, body))
         return report
@@ -1388,6 +1405,30 @@ class Mirror:
         else:
             print_report(report, removed_paths, len(entries), docs_dir, diff_lines)
 
+    def _refresh_tokens(self, tokens):
+        """Refresh local Markdown cache and manifest for indexed docx tokens without walking the Wiki tree."""
+        docx_tokens = list(dict.fromkeys(tokens))
+        if not docx_tokens:
+            return
+        nodes = self.manifest["nodes"]
+        if not all(t in nodes and nodes[t].get("type") == "docx" for t in docx_tokens):
+            self.pull(only=docx_tokens, summary=True)
+            return
+        entries = {k: dict(v) for k, v in nodes.items()}
+        times = modified_times(
+            self.cli,
+            [{"node_token": t, "obj_token": entries[t]["obj"], "obj_type": "docx"} for t in docx_tokens],
+        )
+        for t in docx_tokens:
+            obj = entries[t]["obj"]
+            entries[t]["modified"] = times.get(obj, entries[t].get("modified", ""))
+        fetched = self._fetch_bodies(entries, docx_tokens)
+        saved = self._commit(entries, fetched=fetched, touched_tokens=docx_tokens)
+        if saved is None:
+            return
+        report, removed_paths = saved
+        print(f"更新 {len(report)} 页，移除 {len(removed_paths)} 页；副本：{self.root / 'docs'}")
+
     def _fetch_bodies(self, entries, tokens):
         if not tokens:
             return {}
@@ -1481,6 +1522,7 @@ class Mirror:
         allow_resource_drop=False,
         expected_rev=None,
         force_latest=False,
+        _refresh=True,
     ):
         """Atomically replace a section (or full doc) using rich DocxXML with auto-extracted Mermaid files."""
         token, entry = self._resolve_single_page(page)
@@ -1550,9 +1592,10 @@ class Mirror:
         print(f"写入完成：{entry['path']} (base rev {rev}, warnings={warnings})")
         for item in lint_warnings:
             print(f"[lint-warn] {item}")
-        self.pull(only=[token], summary=True)
+        if _refresh:
+            self._refresh_tokens([token])
 
-    def upsert_table_row(self, page, key, cells, heading=None, expected_rev=None, force_latest=False):
+    def upsert_table_row(self, page, key, cells, heading=None, expected_rev=None, force_latest=False, _refresh=True):
         """Update a matching table row (by first column text) or append a row while preserving colgroup and styles."""
         token, entry = self._resolve_single_page(page)
         doc = self.cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "full")["document"]
@@ -1635,7 +1678,149 @@ class Mirror:
         )
         for item in lint_warnings:
             print(f"[lint-warn] {item}")
-        self.pull(only=[token], summary=True)
+        if _refresh:
+            self._refresh_tokens([token])
+
+    def raw(self, raw_args, out_path=None, cwd=None, no_user=False):
+        """Execute a lark-cli command and optionally write full output atomically without shell redirection."""
+        args = list(raw_args)
+        if args and args[0] == "--":
+            args = args[1:]
+        if not args:
+            sys.exit("raw 需要至少一个 lark-cli 子命令参数。")
+        cli = self.cli if isinstance(self.cli, Cli) else Cli(self.config["profile"])
+        cmd = ["lark-cli", "--profile", cli.profile, *args]
+        has_as = any(a == "--as" or a.startswith("--as=") for a in args)
+        if (
+            not no_user
+            and not has_as
+            and args[0] not in ("auth", "config", "version", "help")
+            and not args[0].startswith("-")
+        ):
+            cmd.extend(["--as", "user"])
+        proc, data = cli._run(cmd, cwd=cwd)
+        payload = proc.stdout if proc.stdout else proc.stderr
+        if out_path is not None:
+            atomic_write_text(Path(out_path), payload)
+        is_err = proc.returncode != 0 or (data is not None and data.get("ok") is False)
+        if is_err:
+            msg = (
+                _cli_error_message(data)
+                if data is not None
+                else (proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
+            )
+            sys.exit(f"lark-cli {' '.join(args[:2])}: {msg[:200]}")
+        if out_path is not None:
+            parts = [f"{len(payload.encode('utf-8'))}B"]
+            if data is not None:
+                if "ok" in data:
+                    parts.append(f"ok={'true' if data.get('ok') else 'false'}")
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                doc_obj = inner.get("document")
+                rev = doc_obj.get("revision_id") if isinstance(doc_obj, dict) else inner.get("revision_id")
+                if rev is not None:
+                    parts.append(f"rev={rev}")
+            print(f"saved {out_path} ({', '.join(parts)})")
+        elif proc.stdout:
+            print(proc.stdout.rstrip())
+
+    def batch(self, spec_file):
+        """Execute multiple write, pull, lint, and raw operations from a JSON spec with deduplicated cache refresh."""
+        spec = json.loads(Path(spec_file).read_text(encoding="utf-8"))
+        ops = spec.get("ops") if isinstance(spec, dict) else spec
+        if not isinstance(ops, list):
+            sys.exit("batch spec 必须是 JSON 数组或包含 ops 数组的对象。")
+        dirty_tokens = []
+
+        def flush_dirty():
+            if dirty_tokens:
+                self._refresh_tokens(list(dirty_tokens))
+                dirty_tokens.clear()
+
+        def require_keys(idx, op, item, *keys):
+            missing = [k for k in keys if item.get(k) is None or (isinstance(item.get(k), str) and not item[k].strip())]
+            if missing:
+                sys.exit(f"batch 第 {idx + 1} 项 {op} 缺少必填字段：{', '.join(missing)}")
+
+        def resolve_write_target(item):
+            token, _ = self._resolve_single_page(item["doc"])
+            expected_rev = item.get("revision_id")
+            force_latest = bool(item.get("force_latest", False)) or (expected_rev is None and token in dirty_tokens)
+            return token, expected_rev, force_latest
+
+        for idx, item in enumerate(ops):
+            if not isinstance(item, dict) or "op" not in item:
+                sys.exit(f"batch 第 {idx + 1} 项缺少 op 字段。")
+            op = str(item["op"]).replace("_", "-")
+            if op == "write-section":
+                require_keys(idx, op, item, "doc", "xml_file")
+                replace_all = bool(item.get("all", False))
+                heading = item.get("heading")
+                if not replace_all and not heading:
+                    sys.exit(f"batch 第 {idx + 1} 项 write-section 需要 heading 或 all=true。")
+                token, expected_rev, force_latest = resolve_write_target(item)
+                self.write_section(
+                    item["doc"],
+                    item["xml_file"],
+                    heading=heading,
+                    replace_all=replace_all,
+                    allow_resource_drop=bool(item.get("allow_resource_drop", False)),
+                    expected_rev=expected_rev,
+                    force_latest=force_latest,
+                    _refresh=False,
+                )
+                if token not in dirty_tokens:
+                    dirty_tokens.append(token)
+            elif op == "upsert-table-row":
+                require_keys(idx, op, item, "doc", "key")
+                cells = item.get("cells")
+                if not isinstance(cells, list) or not cells:
+                    sys.exit(f"batch 第 {idx + 1} 项 upsert-table-row 的 cells 必须是非空数组。")
+                token, expected_rev, force_latest = resolve_write_target(item)
+                self.upsert_table_row(
+                    item["doc"],
+                    item["key"],
+                    cells,
+                    heading=item.get("heading"),
+                    expected_rev=expected_rev,
+                    force_latest=force_latest,
+                    _refresh=False,
+                )
+                if token not in dirty_tokens:
+                    dirty_tokens.append(token)
+            elif op == "pull":
+                only = [_doc_query(d) for d in (item.get("docs") or ())]
+                scopes = item.get("scopes") or ()
+                self.pull(
+                    only=only,
+                    scopes=scopes,
+                    diff_lines=item.get("diff_lines", 40),
+                    summary=item.get("summary", True),
+                )
+                if not only and not scopes:
+                    dirty_tokens.clear()
+            elif op == "raw":
+                raw_args = item.get("args")
+                if not isinstance(raw_args, list) or not raw_args:
+                    sys.exit(f"batch 第 {idx + 1} 项 raw 的 args 必须是非空数组。")
+                self.raw(
+                    raw_args,
+                    out_path=item.get("out"),
+                    cwd=item.get("cwd"),
+                    no_user=bool(item.get("no_user", False)),
+                )
+            elif op == "lint":
+                flush_dirty()
+                self.lint(
+                    only=[_doc_query(d) for d in (item.get("docs") or ())],
+                    scopes=item.get("scopes") or (),
+                    include_archive=bool(item.get("include_archive", False)),
+                    strict=bool(item.get("strict", False)),
+                )
+            else:
+                sys.exit(f"不支持的 batch op：{item['op']}")
+        flush_dirty()
+        print(f"batch complete: {len(ops)} ops")
 
     def lint(self, only=(), scopes=(), include_archive=False, strict=False):
         entries = self.manifest["nodes"]
@@ -1980,6 +2165,15 @@ def main():
     ls_p.add_argument("--until", help="Filter sessions on or before YYYY-MM-DD.")
     ls_p.add_argument("--json", action="store_true", help="Output JSON array.")
 
+    raw_p = sub.add_parser("raw", help="Run a lark-cli command and optionally write output to a file.")
+    raw_p.add_argument("--out", type=Path, help="Write full output atomically to this path instead of stdout.")
+    raw_p.add_argument("--cwd", type=Path, help="Working directory for lark-cli.")
+    raw_p.add_argument("--no-user", action="store_true", help="Do not append --as user automatically.")
+    raw_p.add_argument("raw_args", nargs=argparse.REMAINDER, help="Arguments passed through to lark-cli.")
+
+    batch_p = sub.add_parser("batch", help="Execute multiple write, pull, lint, and raw ops from a JSON spec.")
+    batch_p.add_argument("--spec-file", required=True, type=Path, help="Path to JSON batch specification.")
+
     args = parser.parse_args()
     if args.command == "archive-session" and args.dry_run:
         _, _, meta = _render_session_local(
@@ -2041,6 +2235,10 @@ def main():
         )
     elif args.command == "list-sessions":
         mirror.list_sessions(since=args.since, until=args.until, as_json=args.json)
+    elif args.command == "raw":
+        mirror.raw(args.raw_args, out_path=args.out, cwd=args.cwd, no_user=args.no_user)
+    elif args.command == "batch":
+        mirror.batch(args.spec_file)
 
 
 if __name__ == "__main__":

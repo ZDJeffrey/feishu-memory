@@ -24,6 +24,20 @@ import relocate  # noqa: E402
 MIRROR_CONFIG = {"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}
 
 
+def _find_codex_bin():
+    return next(
+        (
+            p
+            for p in (
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                shutil.which("codex"),
+            )
+            if p and Path(p).exists()
+        ),
+        None,
+    )
+
+
 def _node(title, path=None, obj=None, mod="1", cmod="", rev=None):
     return {
         "title": title,
@@ -147,6 +161,52 @@ class InstallAndHooksChecks(unittest.TestCase):
             with self.subTest(asset=name):
                 asset = Path("assets") / name
                 self.assertEqual((target / asset).read_bytes(), (source / asset).read_bytes())
+
+    def test_codex_rules_generation_idempotency_no_rules_and_uninstall(self):
+        script = str(Path(__file__).with_name("install.py"))
+        source = Path(install.__file__).resolve().parents[1]
+
+        # --no-rules skips creating feishu-memory.rules
+        codex_no_rules = self.path / "codex_no_rules"
+        codex_no_rules.mkdir()
+        subprocess.run(
+            [sys.executable, script, "--codex-home", str(codex_no_rules), "--no-rules"],
+            check=True,
+            capture_output=True,
+        )
+        rules_skip = codex_no_rules / "rules" / install.RULES_FILENAME
+        self.assertFalse(rules_skip.exists())
+
+        # Normal install generates rules idempotently and removes them on --uninstall-hooks
+        codex = self.path / "codex_rules"
+        codex.mkdir()
+        cmd = [sys.executable, script, "--codex-home", str(codex)]
+        subprocess.run(cmd, check=True, capture_output=True)
+        rules_path = codex / "rules" / install.RULES_FILENAME
+        self.assertTrue(rules_path.is_file())
+        first_text = rules_path.read_text(encoding="utf-8")
+        self.assertIn("# Managed by feishu-memory/scripts/install.py", first_text)
+        self.assertIn(str(source / "scripts/mirror.py"), first_text)
+
+        subprocess.run(cmd, check=True, capture_output=True)
+        self.assertEqual(rules_path.read_text(encoding="utf-8"), first_text)
+
+        codex_bin = _find_codex_bin()
+        if codex_bin:
+            for check_cmd in (
+                ["lark-cli", "--profile", "agent-memory", "wiki", "+node-list"],
+                ["python3", "scripts/mirror.py", "sync"],
+            ):
+                res = subprocess.run(
+                    [codex_bin, "execpolicy", "check", "--rules", str(rules_path), *check_cmd],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(json.loads(res.stdout).get("decision"), "allow")
+
+        subprocess.run([*cmd, "--uninstall-hooks"], check=True, capture_output=True)
+        self.assertFalse(rules_path.exists())
 
 
 class RelocationChecks(unittest.TestCase):
@@ -288,6 +348,92 @@ class RelocationChecks(unittest.TestCase):
         self.assertEqual(self.codex_hooks.read_bytes(), original_codex)
         self.assertEqual(self.agy_hooks.read_bytes(), original_agy)
         self.assertIn("Relocated checkout", self.run_relocation("--apply"))
+
+    def test_relocates_and_rolls_back_codex_rules(self):
+        rules_path = self.codex / "rules" / install.RULES_FILENAME
+        install.update_codex_rules(rules_path, self.source, self.codex)
+        original_rules = rules_path.read_bytes()
+
+        # Preflight reports rules update without mutating it
+        preflight_out = self.run_relocation()
+        self.assertIn(str(rules_path), preflight_out)
+        self.assertEqual(rules_path.read_bytes(), original_rules)
+
+        # Late failure after rules replacement rolls back feishu-memory.rules
+        original_replace = os.replace
+
+        def fail_on_agy(src, dst):
+            if dst == self.agy_hooks and src.name == "replacement":
+                raise OSError("injected late rules rollback")
+            original_replace(src, dst)
+
+        with (
+            patch.object(relocate.os, "replace", fail_on_agy),
+            redirect_stderr(StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            self.run_relocation("--apply")
+        self.assertEqual(rules_path.read_bytes(), original_rules)
+
+        # Successful relocation updates mirror.py path in feishu-memory.rules
+        self.run_relocation("--apply")
+        updated_text = rules_path.read_text(encoding="utf-8")
+        self.assertNotIn(str(self.source / "scripts/mirror.py"), updated_text)
+        self.assertIn(str(self.target / "scripts/mirror.py"), updated_text)
+
+        codex_bin = _find_codex_bin()
+        if codex_bin:
+            res = subprocess.run(
+                [
+                    codex_bin,
+                    "execpolicy",
+                    "check",
+                    "--rules",
+                    str(rules_path),
+                    "python3",
+                    str(self.target / "scripts/mirror.py"),
+                    "lint",
+                    "--all",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(json.loads(res.stdout).get("decision"), "allow")
+
+        # Also verify relocating FROM a checkout path containing an apostrophe
+        third = self.home / "third checkout"
+        self.source.unlink()
+        third_script = self.target / "scripts/relocate.py"
+        with (
+            patch.object(Path, "home", return_value=self.home),
+            patch.dict(os.environ, {"CODEX_HOME": str(self.codex)}),
+            patch.object(relocate, "__file__", str(third_script)),
+            patch.object(sys, "argv", [str(third_script), str(third), "--apply"]),
+            redirect_stdout(StringIO()),
+        ):
+            relocate.main()
+        third_text = rules_path.read_text(encoding="utf-8")
+        self.assertNotIn(str(self.target / "scripts/mirror.py"), third_text)
+        self.assertIn(str(third / "scripts/mirror.py"), third_text)
+        if codex_bin:
+            res = subprocess.run(
+                [
+                    codex_bin,
+                    "execpolicy",
+                    "check",
+                    "--rules",
+                    str(rules_path),
+                    "python3",
+                    str(third / "scripts/mirror.py"),
+                    "lint",
+                    "--all",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(json.loads(res.stdout).get("decision"), "allow")
 
 
 class FailOpenCompactHookChecks(unittest.TestCase):
@@ -498,7 +644,7 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
     def test_write_section_aborts_before_replacing_protected_resources(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": _node("架构", obj="obj1")}
-        m.pull = MagicMock()
+        m._refresh_tokens = MagicMock()
         payload = self.root / "sec.xml"
         payload.write_text("<h1>设计</h1><p>新内容</p>", encoding="utf-8")
         for resource, label in (
@@ -612,7 +758,7 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         )
         payload = self.root / "sec.xml"
         payload.write_text("<h1>Section</h1><p>ok</p>", encoding="utf-8")
-        m.pull = MagicMock()
+        m._refresh_tokens = MagicMock()
 
         for fn, args, kw in (
             (m.write_section, ("tok", payload), {"heading": "Section"}),
@@ -634,7 +780,7 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
     def test_upsert_table_row_aborts_before_rebuilding_table_with_resources(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": _node("索引", obj="obj1")}
-        m.pull = MagicMock()
+        m._refresh_tokens = MagicMock()
         doc_xml = (
             '<title id="t">索引</title><table id="tbl1"><tbody><tr><td><p>现有行</p></td>'
             '<td><sheet id="sheet1" token="book1" sheet-id="s1"/></td></tr></tbody></table>'
@@ -670,7 +816,7 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
             return {}
 
         m.cli = fake_cli
-        m.pull = MagicMock()
+        m._refresh_tokens = MagicMock()
         m.upsert_table_row(
             "索引", "TorchOmni", ['<a href="https://feishu.cn/wiki/x">TorchOmni</a>', "<b>已更新</b> & 正常"]
         )
@@ -699,7 +845,7 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
             return {"revision_id": 4, "warnings": []}
 
         m.cli = fake_cli
-        m.pull = MagicMock()
+        m._refresh_tokens = MagicMock()
         sec_file = self.root / "sec.xml"
         sec_file.write_text("<h1>第一部分</h1><p>更新后</p>", encoding="utf-8")
         m.write_section("协议", sec_file, heading="第一部分")
@@ -707,6 +853,313 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         self.assertIn("--start-block-id", update_call)
         self.assertEqual(update_call[update_call.index("--start-block-id") + 1], "h1")
         self.assertEqual(update_call[update_call.index("--end-block-id") + 1], "li2")
+
+    def test_refresh_tokens_avoids_wiki_scan(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        m.manifest["nodes"] = {
+            "tok1": _node("Alpha", path="Alpha.md", obj="obj1", mod="10", cmod="10", rev=3),
+            "tok2": _node("Beta", path="Beta.md", obj="obj2", mod="20", cmod="20", rev=5),
+        }
+        m.scan = MagicMock(side_effect=AssertionError("scan() must not be called"))
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("drive", "metas", "batch_query"):
+                return {"metas": [{"doc_token": "obj1", "latest_modify_time": "99"}]}
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 4, "content": "# Alpha\n\nUpdated body"}}
+            return {}
+
+        m.cli = fake_cli
+        with redirect_stdout(StringIO()) as out:
+            m._refresh_tokens(["tok1"])
+        self.assertIn("更新 1 页，移除 0 页", out.getvalue())
+        self.assertFalse(m.scan.called)
+        self.assertIn("Updated body", (self.cache / "docs/Alpha.md").read_text(encoding="utf-8"))
+        saved = json.loads(m.manifest_path.read_text(encoding="utf-8"))["nodes"]
+        self.assertEqual(
+            (saved["tok1"]["revision"], saved["tok1"]["modified"], saved["tok1"]["cached_modified"]), (4, "99", "99")
+        )
+        self.assertEqual(saved["tok2"]["revision"], 5)
+
+        # Subsequent status() sees matching modified/cached_modified and reports up to date
+        m.scan = lambda: mirror.plan(
+            m.manifest["nodes"],
+            [
+                {
+                    "node_token": "tok1",
+                    "obj_token": "obj1",
+                    "obj_type": "docx",
+                    "title": "Alpha",
+                    "parent_node_token": "",
+                },
+                {
+                    "node_token": "tok2",
+                    "obj_token": "obj2",
+                    "obj_type": "docx",
+                    "title": "Beta",
+                    "parent_node_token": "",
+                },
+            ],
+            {"tok1": "Alpha.md", "tok2": "Beta.md"},
+            {"obj1": "99", "obj2": "20"},
+        )
+        with redirect_stdout(StringIO()) as status_out:
+            m.status()
+        self.assertIn("up to date (2 pages)", status_out.getvalue())
+
+        # Unindexed token falls back safely to pull(only=..., summary=True)
+        m.pull = MagicMock()
+        m._refresh_tokens(["tok_new"])
+        m.pull.assert_called_once_with(only=["tok_new"], summary=True)
+
+    def test_raw_subcommand_writes_output_and_handles_auth(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        recorded = []
+        large_body = "x" * 400
+        ok_payload = json.dumps({"ok": True, "data": {"document": {"revision_id": 48, "content": large_body}}})
+
+        def fake_run(cmd, capture_output=True, text=True, cwd=None):
+            recorded.append((cmd, cwd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=ok_payload, stderr="")
+
+        out_file = self.root / "raw/p1.json"
+        with patch.object(mirror.subprocess, "run", fake_run), redirect_stdout(StringIO()) as out:
+            m.raw(["--", "docs", "+fetch", "--doc", "obj1", "--detail", "full"], out_path=out_file)
+        summary = out.getvalue().strip()
+        self.assertLessEqual(len(summary), 120)
+        self.assertIn("saved ", summary)
+        self.assertIn("ok=true", summary)
+        self.assertIn("rev=48", summary)
+        self.assertNotIn(large_body, summary)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), ok_payload)
+        self.assertEqual(
+            recorded[0][0],
+            ["lark-cli", "--profile", "p", "docs", "+fetch", "--doc", "obj1", "--detail", "full", "--as", "user"],
+        )
+
+        # auth and --no-user do not append --as user
+        recorded.clear()
+
+        def fake_auth(cmd, capture_output=True, text=True, cwd=None):
+            recorded.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true, "data": {"authed": true}}', stderr="")
+
+        with patch.object(mirror.subprocess, "run", fake_auth), redirect_stdout(StringIO()) as out:
+            m.raw(["auth", "status"])
+            m.raw(["docs", "+search", "--query", "abc"], no_user=True)
+        self.assertEqual(recorded[0], ["lark-cli", "--profile", "p", "auth", "status"])
+        self.assertEqual(recorded[1], ["lark-cli", "--profile", "p", "docs", "+search", "--query", "abc"])
+
+        # Error JSON writes file when --out is given and exits non-zero
+        err_file = self.root / "raw/err.json"
+
+        def fake_err(cmd, capture_output=True, text=True, cwd=None):
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout='{"ok": false, "error": {"message": "forbidden"}}', stderr=""
+            )
+
+        with patch.object(mirror.subprocess, "run", fake_err), self.assertRaisesRegex(SystemExit, "forbidden"):
+            m.raw(["docs", "+fetch", "--doc", "bad"], out_path=err_file)
+        self.assertIn("forbidden", err_file.read_text(encoding="utf-8"))
+
+        # End-to-end subprocess CLI test for raw --out ... -- <flags>
+        stub_dir = self.root / "bin"
+        stub_dir.mkdir()
+        stub_cli = stub_dir / "lark-cli"
+        stub_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            'print(json.dumps({"ok": True, "data": {"document": {"revision_id": 77}, "argv": sys.argv[1:]}}))\n',
+            encoding="utf-8",
+        )
+        stub_cli.chmod(0o755)
+        cfg_file = self.root / "cfg.json"
+        cfg_file.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
+        cli_out_file = self.root / "raw/subproc.json"
+        env = dict(os.environ, PATH=f"{stub_dir}:{os.environ.get('PATH', '')}", FEISHU_MEMORY_CONFIG=str(cfg_file))
+        sub_res = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).with_name("mirror.py")),
+                "--mirror",
+                str(self.cache),
+                "raw",
+                "--out",
+                str(cli_out_file),
+                "--",
+                "docs",
+                "+fetch",
+                "--doc",
+                "obj1",
+                "--detail",
+                "full",
+                "--output-type",
+                "json",
+            ],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("rev=77", sub_res.stdout)
+        parsed = json.loads(cli_out_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["data"]["argv"],
+            [
+                "--profile",
+                "p",
+                "docs",
+                "+fetch",
+                "--doc",
+                "obj1",
+                "--detail",
+                "full",
+                "--output-type",
+                "json",
+                "--as",
+                "user",
+            ],
+        )
+
+    def test_batch_spec_file_executes_mixed_ops_with_dedup_refresh(self):
+        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        m.manifest["nodes"] = {
+            "tokA": _node("PageA", path="PageA.md", obj="objA", mod="10", cmod="10", rev=2),
+            "tokB": _node("PageB", path="PageB.md", obj="objB", mod="20", cmod="20", rev=7),
+        }
+        m.scan = MagicMock(side_effect=AssertionError("scan() must not be called during batch"))
+
+        state = {
+            "objA": {"rev": 2, "xml": '<title id="tA">PageA</title><h1 id="hA">S1</h1><p id="pA">old</p>'},
+            "objB": {
+                "rev": 7,
+                "xml": (
+                    '<title id="tB">PageB</title>'
+                    '<table id="tblB"><tbody>'
+                    '<tr><td><p id="k0">init</p></td><td><p id="v0">0</p></td></tr>'
+                    "</tbody></table>"
+                ),
+            },
+        }
+        table_writes = []
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                doc_id = args[args.index("--doc") + 1]
+                return {"document": {"revision_id": state[doc_id]["rev"], "content": state[doc_id]["xml"]}}
+            if args[:2] == ("docs", "+update"):
+                doc_id = args[args.index("--doc") + 1]
+                content_arg = args[args.index("--content") + 1]
+                written = (Path(cwd) / content_arg.lstrip("@./")).read_text(encoding="utf-8")
+                state[doc_id]["rev"] += 1
+                if doc_id == "objB":
+                    table_writes.append(written)
+                    updated_tbl = written.replace("<table>", '<table id="tblB">', 1)
+                    state[doc_id]["xml"] = f'<title id="tB">PageB</title>{updated_tbl}'
+                return {"revision_id": state[doc_id]["rev"], "warnings": []}
+            return {}
+
+        m.cli = fake_cli
+        m._refresh_tokens = MagicMock()
+
+        sec_xml = self.root / "sec_a.xml"
+        sec_xml.write_text("<h1>S1</h1><p>new body</p>", encoding="utf-8")
+        raw_out = self.root / "batch_raw.json"
+        spec_file = self.root / "ops.json"
+        spec_file.write_text(
+            json.dumps(
+                {
+                    "ops": [
+                        {"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(sec_xml)},
+                        {"op": "upsert-table-row", "doc": "PageB", "key": "r1", "cells": ["r1", "v1"]},
+                        {"op": "upsert-table-row", "doc": "PageB", "key": "r2", "cells": ["r2", "v2"]},
+                        {"op": "raw", "args": ["docs", "+fetch", "--doc", "objA"], "out": str(raw_out)},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def fake_raw_run(cmd, capture_output=True, text=True, cwd=None):
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ok": True, "data": {"document": {"revision_id": 3}}}), stderr=""
+            )
+
+        cfg = self.root / "cfg.json"
+        cfg.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
+        with (
+            patch.object(mirror.subprocess, "run", fake_raw_run),
+            redirect_stdout(StringIO()) as out,
+        ):
+            m.batch(spec_file)
+
+        batch_out = out.getvalue()
+        self.assertIn("batch complete: 4 ops", batch_out)
+        self.assertFalse(m.scan.called)
+        self.assertEqual(len(table_writes), 2)
+        self.assertIn("r1", table_writes[1])
+        self.assertIn("r2", table_writes[1])
+        m._refresh_tokens.assert_called_once_with(["tokA", "tokB"])
+        self.assertTrue(raw_out.is_file())
+
+        # Also verify CLI main() dispatches batch and raw subcommands
+        with (
+            patch.object(mirror, "CONFIG", cfg),
+            patch.object(mirror.subprocess, "run", fake_raw_run),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "mirror.py",
+                    "--mirror",
+                    str(self.cache),
+                    "raw",
+                    "--out",
+                    str(raw_out),
+                    "--",
+                    "docs",
+                    "+fetch",
+                    "--doc",
+                    "objA",
+                ],
+            ),
+            redirect_stdout(StringIO()) as cli_out,
+        ):
+            mirror.main()
+        self.assertIn("saved ", cli_out.getvalue())
+
+        cli_batch_spec = self.root / "cli_ops.json"
+        cli_batch_spec.write_text(
+            json.dumps([{"op": "raw", "args": ["docs", "+fetch", "--doc", "objA"], "out": str(raw_out)}]),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(mirror, "CONFIG", cfg),
+            patch.object(mirror.subprocess, "run", fake_raw_run),
+            patch.object(
+                sys, "argv", ["mirror.py", "--mirror", str(self.cache), "batch", "--spec-file", str(cli_batch_spec)]
+            ),
+            redirect_stdout(StringIO()) as batch_cli_out,
+        ):
+            mirror.main()
+        self.assertIn("batch complete: 1 ops", batch_cli_out.getvalue())
+
+        # Validation errors for unknown op and missing required keys
+        bad_specs = [
+            ([{"op": "unknown-op"}], "不支持的 batch op"),
+            ([{"op": "write-section", "heading": "S1", "xml_file": str(sec_xml)}], "缺少必填字段：doc"),
+            ([{"op": "write-section", "doc": "PageA", "heading": "S1"}], "缺少必填字段：xml_file"),
+            ([{"op": "write-section", "doc": "PageA", "xml_file": str(sec_xml)}], "需要 heading 或 all=true"),
+            ([{"op": "upsert-table-row", "key": "r1", "cells": ["a"]}], "缺少必填字段：doc"),
+            ([{"op": "upsert-table-row", "doc": "PageB", "cells": ["a"]}], "缺少必填字段：key"),
+            ([{"op": "upsert-table-row", "doc": "PageB", "key": "r1", "cells": []}], "cells 必须是非空数组"),
+            ([{"op": "raw", "args": []}], "args 必须是非空数组"),
+        ]
+        bad_spec_file = self.root / "bad_ops.json"
+        for ops_list, expected_msg in bad_specs:
+            bad_spec_file.write_text(json.dumps({"ops": ops_list}), encoding="utf-8")
+            with self.subTest(ops=ops_list), self.assertRaisesRegex(SystemExit, expected_msg):
+                m.batch(bad_spec_file)
 
 
 class XmlAndMarkdownLintChecks(unittest.TestCase):
@@ -852,7 +1305,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
     def test_write_section_and_upsert_table_row_tiered_gate(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": _node("目标页", path="目标页.md", obj="obj1")}
-        m.pull = MagicMock()
+        m._refresh_tokens = MagicMock()
 
         long_existing = "".join(f'<p id="p{i}">已有 {i}</p>' for i in range(745))
         doc_xml = (
@@ -907,7 +1360,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         self.assertIn("写入完成：目标页.md", ws_out)
         self.assertIn("[lint-warn] [anti_disclaimer]", ws_out)
         self.assertIn("[lint-warn] [anti_text_wall]", ws_out)
-        m.pull.assert_called_with(only=["tok1"], summary=True)
+        m._refresh_tokens.assert_called_with(["tok1"])
 
         # L1 soft warning in upsert_table_row proceeds and prints [lint-warn]
         calls.clear()

@@ -20,7 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from install import HOOK_NAME
+from install import HOOK_NAME, RULES_FILENAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -153,6 +153,25 @@ def _hook_edit(path: Path, platform: str, source: Path, target: Path) -> _Edit |
     return _Edit(path, original, updated)
 
 
+def _rules_edit(path: Path, source: Path, target: Path) -> _Edit | None:
+    if path.is_symlink():
+        raise RuntimeError(f"Will not replace a symlinked rules file: {path}")
+    if not path.is_file():
+        return None
+    original = path.read_bytes()
+    old_mirror = str(source / "scripts/mirror.py")
+    new_mirror = str(target / "scripts/mirror.py")
+    updated = (
+        original.decode("utf-8")
+        .replace(json.dumps(old_mirror), json.dumps(new_mirror))
+        .replace(old_mirror, new_mirror)
+        .encode("utf-8")
+    )
+    if updated == original:
+        return None
+    return _Edit(path, original, updated)
+
+
 def _plan_edits(source: Path, target: Path) -> list[_Edit]:
     home = Path.home()
     codex = Path(os.environ.get("CODEX_HOME", home / ".codex")).expanduser()
@@ -164,17 +183,19 @@ def _plan_edits(source: Path, target: Path) -> list[_Edit]:
         if link.is_symlink() and link.resolve() == source:
             link = link.parent.resolve() / link.name
             edits[link] = _Edit(link, os.readlink(link), str(target))
-    for path, platform in (
-        (codex / "hooks.json", "codex"),
-        (gemini / "hooks.json", "agy"),
-        (claude / "settings.json", "claude"),
-    ):
-        path = path.parent.resolve() / path.name
-        edit = _hook_edit(path, platform, source, target)
+    config_candidates: list[tuple[Path, Callable[..., _Edit | None]]] = [
+        (codex / "hooks.json", partial(_hook_edit, platform="codex")),
+        (gemini / "hooks.json", partial(_hook_edit, platform="agy")),
+        (claude / "settings.json", partial(_hook_edit, platform="claude")),
+        (codex / "rules" / RULES_FILENAME, _rules_edit),
+    ]
+    for path, make_edit in config_candidates:
+        resolved = path.parent.resolve() / path.name
+        edit = make_edit(resolved, source=source, target=target)
         if edit is not None:
-            if path in edits:
-                raise RuntimeError(f"Multiple platform configs resolve to {path}")
-            edits[path] = edit
+            if resolved in edits:
+                raise RuntimeError(f"Multiple platform configs resolve to {resolved}")
+            edits[resolved] = edit
     for path in edits:
         if source in path.parents:
             raise RuntimeError(f"Platform entry is inside the checkout: {path}")

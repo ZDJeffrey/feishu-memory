@@ -44,4 +44,4 @@
 2. 单文件包含 CSS、JS 和必要数据。声明 `use-iframe=true`、`html-box-height-mode=auto` 和描述性 `description`。正常文档流自适应宽度，展开反馈后仍可完整阅读。不要依赖宿主 DOM、远程资源、网络、持久化、剪贴板、账户凭据或权限变化。按当前 CLI 扩展块指南校验大小与格式。
 3. 先在本地验证，再从临时目录按 [文档写入流程](operations.md) 解析 DocxXML 草稿。用 `<html5-block path="@./widget.html"/>` 插入；修改时先读 revision_id 与 block ID，再局部替换。不要将后续页面中的用户操作或答案回写。无需变更时不重复添加。
 4. 用 `docs +fetch --detail full` 获取 data-ref，再取 document.reference_map["html5-block"] 对应的 data 或 path。比对原文、输入、版本与相邻对象。更新后重取 ID。缓存里的占位标签只能用于定位。
-5. 交付前独立复核数值与事件依赖；实际测试播放、暂停、倒退、复位、错题反馈和边界输入。检查默认宽度与窄屏、深浅主题、键盘焦点、数字遮挡、内容裁切及减少动效。分别记录本地可用、云端写入、真实客户端可操作的验证范围。
+5. 交付前独立复核数值与事件依赖，在本地通过 Headless Chrome（`--headless --screenshot --window-size=960,720`）配合 DOM 断言脚本测试播放、暂停、倒退、复位、错题反馈、深浅主题与窄屏无裁切；**严禁在主窗口用 CUA 浏览器 `getState()` 反复抓取飞书在线网页全量无障碍树**。分别记录本地可用与云端写入状态。
