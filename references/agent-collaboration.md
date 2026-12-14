@@ -7,7 +7,10 @@
 - **代码与调测下放红线（`≤2 文件且 ≤100 行`）**：主 Agent 仅亲自执行 `≤2` 个文件、预估改动 `≤100` 行且免多轮编译/测试试错的手术式直修；凡涉及 `≥3` 个文件、`>100` 行代码、新建模块/项目初始化或“编码 + Ruff/单测修错”闭环，主控锁定 `B1`（定接口契约、验收命令与暗卷），实现与调测强制下放 `B3`/`B4`。
 - **广度检索与批处理红线（`≥5 文件`）**：1–4 个已知目标文件由主控直读；预计连续检索/读取 `≥5` 个文件、跨目录摸排、批量跑测或长耗时监控强制下放 `B6`，仅回传结构化结论与关键路径行号。
 - **大改动消肿红线（`>120 行 diff`）**：写任务 `git diff > 120` 行时，强制派宿主原生 `B5` 子 Agent 去防御性消肿、运行 `ruff` 并独立复跑明暗双卷（`≤120` 行由主控直审）。
-- **正文主权与跨平台防污染红线**：飞书文档正文、学术论文措辞、表格结构与 Mermaid 图逻辑由主控 `B1` 100% 独占定稿与写回（多篇独立长文档并行重构时仅允许派同级主模型 subagent）；轻量执行者仅承接复杂 L2 DSL/SVG 画板多轮布局校验或纯机械节点搬运。在跨平台混用模式中，**AGY 主会话（Gemini 4 Carbon / Neon）独占全部飞书人读文档定稿权**，委托给 Codex `gpt-6.3-astra` 的任务严格锁定在 `B2`（只读挑刺/盲出方案）与 `B3`（编码跑测与数据采集，产出仅写入本地 `/tmp/handoff-*.md` 回执或 Sheets 数据表，严禁跨平台 `B3` 直写飞书长文）。
+- **按产物载体精细路由（散文叙事 vs 结构化富工具载体）**：
+  - **散文叙事与科学图谱主权（`B1` 主控独占）**：对外用户沟通、飞书 Docx 技术博客/系统长文/实验正文/周报/导读定稿、学术论文措辞及复杂科研论文图表/实验曲线判读（VIALS-AA 优势区），在跨平台混用中由 **AGY 主会话（Gemini 4 Carbon / Neon）100% 独占**。
+  - **结构化富工具产物专项下放（`B3` / `B3-Artifact`）**：当任务涉及重度工具闭环与严格 Schema/DOM 构建——包括**复杂飞书 Sheets 多表公式建模与原生统计图、离线单文件 HTML5 状态机交互组件（含 UI 草图转前端）、飞书 Slides 元素级复杂 XML 排版、L2 DSL/SVG 原生画板**以及底层 CUDA/系统核心编码时，跨平台模式支持经 `agent-bridge` 派发 `gpt-6.3-astra` 闭环构建。
+  - **防幻觉双护栏（输入真值冻结 + 输出确定性验真）**：针对 `gpt-6.3-astra` 存在 5%–6% 引用编造与过度确信脑补倾向，派活时必须在 `/tmp/task-*.md` **冻结传入已核实的原始 CSV/JSON/实验真值与页面核心结论**（严禁让其凭记忆填补实验数字或文献 DOI）；交付后 Sheets 必跑 `sheets +formula-verify` 校验零公式错误，Docx 配套正文仍由 Carbon / Neon 定稿合入。
 
 ## 原子行为与多平台路由速查
 
@@ -15,7 +18,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **`B1` 规划与可读定稿** | 主会话档位（高代价不可逆决策按需升档） | 主会话 Gemini 4 Carbon / Neon | 主会话 `gpt-6.3-astra`（定时任务默认 `high`，交互沿用用户档位） | **AGY 主会话 Carbon / Neon**（独占对外表达、终审合入与飞书写回） | `opus` / `sonnet` |
 | **`B2` 盲出方案 / 漏洞挑刺** | `high`（命中高复杂度信号升 `xhigh`；≤2 轮） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.3-astra` (`fork_turns=none`) | `agent-bridge` -> Codex `gpt-6.3-astra` (`-s read-only`) | `opus` |
-| **`B3` 核心模块攻坚** | `high`（仅首轮未过且收敛至 1–2 函数 `resume` 升 `xhigh`） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.3-astra` (`high`) | `agent-bridge` (`--new-worktree`) -> Codex `gpt-6.3-astra`（内部可调 `terra`/`luna`） | `opus` |
+| **`B3` 核心攻坚与富工具产物** | `high`（仅首轮未过且收敛至 1–2 函数 `resume` 升 `xhigh`） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.3-astra` (`high`) | `agent-bridge` (`--new-worktree`) -> Codex `gpt-6.3-astra`（核心代码 + 冻结真值下的复杂 Sheets/HTML5/Slides XML 构建） | `opus` |
 | **`B4` 常规编码 / 画板** | `medium`（多状态联动/跨进程清理升 `high`） | 原生 `self` / `browser` (`flash`) | 原生 subagent `gpt-6.1-terra` (`medium`) | worktree 内由 B3 的 Astra 派 `terra`；独立周边/浏览器/L2 画板派 AGY 原生 `flash` | `sonnet` |
 | **`B5` 代码消肿与独立验收** | `medium`（不升档；契约冲突交回主控） | 原生 `self` (`inherit`[Neon] / `pro`) | 原生 subagent `gpt-6.1-terra` (`medium`) | **AGY 原生 `self`** (`inherit`[Neon] / `pro` / `flash`) 进 worktree 消肿复跑 | `sonnet` |
 | **`B6` 批处理与大检索** | 锁死 `low`（永不升档） | 原生 `research` (`flash`) / `flash_lite` | 原生 subagent `gpt-6-luna` (`low`) | 大检索派 AGY 原生 `research` (`flash`)；跑测调 `luna` 或 `agent-bridge batch-run` | `haiku` |
@@ -26,7 +29,7 @@
 ## 模型升级、定时任务与无人值守维护
 
 - 模型评测、任务迁移和回退前读取 Wiki《模型评测与升级规范》，以《模型能力与任务分配》为当前分工依据，禁止 Agent 未经中文技术长文盲测验收自行修改规范放宽写库权限。
-- **定时任务观察期硬门禁**：现行定时任务（工作日每日论文导读、每周一 00:00 组会周报与月度知识库自愈）暂维持既有调度器执行，但所有飞书写回必须统一经过 `mirror.py write-section` / `upsert-table-row` 接受代码级 Linter 校验（强制阻断免责套话、零粗体纯文本墙、电报体断头残句、过载单元格与单页超长追加膨胀），局部保护块更新后必须执行 `mirror.py lint --doc <页面>` 验收零违规。
+- **定时任务观察期与软硬分级门禁**：现行定时任务（工作日每日论文导读、每周一 00:00 组会周报与月度知识库自愈）暂维持既有调度器观察运行；所有飞书写回走 `mirror.py` 接受 **L0 安全硬拦截**（阻断资源误毁、截断残句与 >750 逻辑行极端失控）与 **L1 文风软告警**（`[lint-warn]` 提示免责词、缺粗体长段与篇幅偏长而不中断正常交付）。
 - **无人值守自动优化边界**：周期性维护通过 `mirror.py list-sessions`、Wiki `manifest.json` 变更与 Git 记录聚合自然周增量，自动完成周报成文、项目状态表与二级索引同步、过时实验轮次破坏性合并、旧稿归入 `历史归档/` 及月末 `mirror.py lint --all` 自动消肿（单次自动治理上限 ≤10 页，改前记录基准 `revision_id`，回读异常立即调用 `+history-revert` 回滚）。
 
 ## 交付、并行与飞书写回

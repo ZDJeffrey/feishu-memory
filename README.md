@@ -38,7 +38,7 @@ python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory" --apply
 1. **首次配置**：按 [首次配置](references/setup.md) 安装 `lark-cli`、绑定 App ID 并完成浏览器授权，自动连接“知识与协作入口”并写入 `~/.config/feishu-memory/config.json`。
 2. **秒级启动与多机同步**：主 Agent 运行 `python3 scripts/mirror.py sync`，并行同步目录元数据、更新核心规范页、生成本地 `TREE.md`，并按 24 小时周期执行非阻塞 Git 快进更新与 `lark-cli` 被动版本感知；进入具体项目时运行 `mirror.py pull --scope <目录>` 懒加载目标子树。
 3. **压缩后按需重装**：仅在启用过 `feishu-memory` 的会话发生上下文压缩后，Fail-Open Hook 自动注入一次最近访问文档清单，引导 Agent 按当前阶段按需重读必要飞书规范并丢弃过期上下文。
-4. **原子富 XML 写回与写前 Linter 硬门禁**：主 Agent 100% 负责正文与结构撰写，调用 `mirror.py write-section` 或 `mirror.py upsert-table-row` 单步完成 5 项写前可读性 Linter 校验（阻断免责套话、零粗体文本墙、断头残句、过载单元格与超长追加膨胀）、基准版本校验、Mermaid `.mmd` 自动抽离、受保护资源熔断与单页缓存刷新；常规流程图、时序图与架构图优先使用 `<whiteboard type="mermaid">`。
+4. **原子富 XML 写回与软硬分级门禁**：主 Agent 掌控散文叙事与信息架构，调用 `mirror.py write-section` 或 `mirror.py upsert-table-row` 单步完成基准版本校验、Mermaid `.mmd` 自动抽离、原生资源保护与分级质量门禁（**L0 硬拦截**仅阻断资源误毁、截断残句与 >750 逻辑行极端失控；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与常规篇幅偏长而不卡死正常写入）。
 5. **受众三分流、会话归档与自动自愈**：按[学习与知识归纳](references/learning.md)将技术博客/系统设计人读正文、Base/Sheets 共享事实与 Agent 续接记忆解耦；发出“收尾至飞书中”口令时由 `mirror.py archive-session` 确定性脱敏归档会话至私有云盘 `Agent Sessions`，配合 `list-sessions` 与 `mirror.py lint --all` 支撑周一零点无人工介入知识库收敛自愈。
 6. **安全红线**：永久物理删除无备份节点、跨项目搬移根目录树、修改对外分享权限及写入记忆 Wiki 与 `Agent Sessions` 之外的位置前必须取得用户确认。
 

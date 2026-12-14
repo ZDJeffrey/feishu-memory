@@ -730,94 +730,131 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             '<a href="https://a">1</a><a href="https://b">2</a><a href="https://c">3</a>'
             '<a href="https://d">4</a><a href="https://e">5</a></p></td></tr></tbody></table>'
         )
-        mirror.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md")
+        self.assertEqual(mirror.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md"), [])
 
         exempt_xml = "<p>测试通过，不代表上线可用；想一想为什么？</p>"
-        mirror.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作规范.md")
+        self.assertEqual(mirror.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作规范.md"), [])
         quiz_xml = "<p>先猜一猜下一阶段显存会如何变化？</p>"
-        mirror.lint_xml_payload(quiz_xml, page_path="记忆系统/交互学习｜双缓冲.md")
+        self.assertEqual(mirror.lint_xml_payload(quiz_xml, page_path="记忆系统/交互学习｜双缓冲.md"), [])
 
-    def test_lint_xml_payload_blocks_disclaimer_wall_fragment_quiz_and_fat_cell(self):
-        with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload("<p>回归通过，不代表并发可用。</p>", page_path="项目.md")
-        self.assertIn("anti_disclaimer", str(ctx.exception))
-        self.assertIn("不代表", str(ctx.exception))
+    def test_lint_xml_payload_l1_soft_warnings_return_without_abort(self):
+        warns = mirror.lint_xml_payload("<p>回归通过，不能外推至全部并发场景。</p>", page_path="项目.md")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("anti_disclaimer", warns[0])
+        self.assertIn("不能外推", warns[0])
 
-        # Single paragraph > 240 chars without <b>
-        with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(f"<p>{'字' * 245}</p>")
-        self.assertIn("anti_text_wall", str(ctx.exception))
+        # 245 chars is below the 260 single-paragraph threshold; 270 chars triggers L1 soft warning
+        self.assertEqual(mirror.lint_xml_payload(f"<p>{'字' * 245}</p>"), [])
+        wall_warns = mirror.lint_xml_payload(f"<p>{'字' * 270}</p>")
+        self.assertTrue(any("anti_text_wall" in w for w in wall_warns))
 
         # Nested <b> satisfies bold requirement
-        mirror.lint_xml_payload(f'<p><a href="https://x"><b>结论</b></a>：{"字" * 245}</p>')
+        self.assertEqual(mirror.lint_xml_payload(f'<p><a href="https://x"><b>结论</b></a>：{"字" * 270}</p>'), [])
 
-        # 4 consecutive > 110 chars without <b>
+        # 4 consecutive > 110 chars without <b> triggers L1 soft warning; heading breaks run
         four_paras = "".join(f"<p>{'段' * 115}</p>" for _ in range(4))
-        with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(four_paras)
-        self.assertIn("anti_text_wall", str(ctx.exception))
-
-        # Heading breaks consecutive run
+        self.assertTrue(any("anti_text_wall" in w for w in mirror.lint_xml_payload(four_paras)))
         broken_run = f"<p>{'段' * 115}</p><p>{'段' * 115}</p><h2>小节</h2><p>{'段' * 115}</p><p>{'段' * 115}</p>"
-        mirror.lint_xml_payload(broken_run)
+        self.assertEqual(mirror.lint_xml_payload(broken_run), [])
 
-        # Fragment after heading & quiz phrase
-        for bad_xml in (
-            "<h2>是否兼容？</h2><p>不是。</p>",
-            "<h2>失败原因</h2><p>主要有：</p>",
+        # Soft fragment (5-6 chars / dangling colon) & quiz phrase return L1 warnings
+        for soft_xml in (
+            "<h2>是否兼容？</h2><p>完全可以。</p>",
+            "<h2>失败原因</h2><p>可能有三个原因：</p>",
             "<p>不妨想一想为什么这里会阻塞。</p>",
         ):
-            with self.subTest(bad_xml=bad_xml), self.assertRaises(SystemExit) as ctx:
-                mirror.lint_xml_payload(bad_xml, page_path="普通页.md")
-            self.assertIn("anti_fragment_and_quiz", str(ctx.exception))
+            with self.subTest(soft_xml=soft_xml):
+                frag_warns = mirror.lint_xml_payload(soft_xml, page_path="普通页.md")
+                self.assertTrue(any("anti_fragment_and_quiz" in w for w in frag_warns))
 
-        # Index table thresholds (190 chars, 2 <br>, 4 <a>) vs tech table (320 chars, 4 <br>)
-        index_over_chars = (
+        # Soft cell thresholds: index (190 chars, 2 <br>, 4 <a>) and tech (320 chars, 4 <br>)
+        index_soft_chars = (
             "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
             f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 195}</p></td></tr></tbody></table>"
         )
-        with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(index_over_chars)
-        self.assertIn("anti_fat_cell", str(ctx.exception))
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(index_soft_chars)))
 
-        index_over_links = (
+        index_soft_links = (
             "<table><thead><tr><th>主题</th><th>按任务查找</th></tr></thead>"
             "<tbody><tr><td><p>模块</p></td><td><p>"
             + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(5))
             + "</p></td></tr></tbody></table>"
         )
-        with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(index_over_links)
-        self.assertIn("anti_fat_cell", str(ctx.exception))
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(index_soft_links)))
 
         tech_over_br = (
             "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
             "<tbody><tr><td><p>A</p></td><td><p>1<br/>2<br/>3<br/>4<br/>5<br/>6</p></td></tr></tbody></table>"
         )
-        with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(tech_over_br)
-        self.assertIn("anti_fat_cell", str(ctx.exception))
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tech_over_br)))
 
-    def test_lint_xml_payload_bloat_and_write_gates_abort_before_update(self):
-        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(421)) + "</ul>"
+        tech_soft_chars = (
+            "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
+            f"<tbody><tr><td><p>A</p></td><td><p>{'数' * 330}</p></td></tr></tbody></table>"
+        )
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tech_soft_chars)))
+
+        # Regular bloat (> 420, <= 750) returns L1 warning without abort
+        med_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(421)) + "</ul>"
+        self.assertTrue(
+            any("anti_append_bloat" in w for w in mirror.lint_xml_payload(med_items, page_path="普通页面.md"))
+        )
+
+    def test_lint_xml_payload_l0_hard_blocks_and_exemptions(self):
+        for orphan_xml in (
+            "<h2>是否兼容？</h2><p>不是。</p>",
+            "<h1>确认？</h1><p>是的。</p>",
+            "<h3>结论</h3><p>不可行。</p>",
+        ):
+            with self.subTest(orphan_xml=orphan_xml), self.assertRaises(SystemExit) as ctx:
+                mirror.lint_xml_payload(orphan_xml, page_path="普通页.md")
+            self.assertIn("hard_orphan_fragment", str(ctx.exception))
+
+        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(751)) + "</ul>"
         with self.assertRaises(SystemExit) as ctx:
             mirror.lint_xml_payload(many_items, page_path="普通页面.md")
-        self.assertIn("anti_append_bloat", str(ctx.exception))
+        self.assertIn("hard_extreme_bloat", str(ctx.exception))
 
-        # Exempt pages pass bloat check
+        # Exempt pages pass both soft and hard bloat checks
         for exempt_path in (
             "ElasticFusers/历史归档/早期记录.md",
             "模型推理优化实践/Hy-image3.5/部署配置快照.md",
             "写作与表达/技术写作学习指南.md",
         ):
-            mirror.lint_xml_payload(many_items, page_path=exempt_path)
+            self.assertEqual(mirror.lint_xml_payload(many_items, page_path=exempt_path), [])
 
-        # Mirror.write_section and Mirror.upsert_table_row abort before docs +update
+        index_hard_chars = (
+            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
+            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 385}</p></td></tr></tbody></table>"
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(index_hard_chars)
+        self.assertIn("hard_extreme_bloat", str(ctx.exception))
+
+        index_hard_links = (
+            "<table><thead><tr><th>主题</th><th>按任务查找</th></tr></thead>"
+            "<tbody><tr><td><p>模块</p></td><td><p>"
+            + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(9))
+            + "</p></td></tr></tbody></table>"
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(index_hard_links)
+        self.assertIn("hard_extreme_bloat", str(ctx.exception))
+
+        tech_hard_chars = (
+            "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
+            f"<tbody><tr><td><p>A</p></td><td><p>{'数' * 655}</p></td></tr></tbody></table>"
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload(tech_hard_chars)
+        self.assertIn("hard_extreme_bloat", str(ctx.exception))
+
+    def test_write_section_and_upsert_table_row_tiered_gate(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         m.manifest["nodes"] = {"tok1": _node("目标页", path="目标页.md", obj="obj1")}
         m.pull = MagicMock()
 
-        long_existing = "".join(f'<p id="p{i}">已有 {i}</p>' for i in range(415))
+        long_existing = "".join(f'<p id="p{i}">已有 {i}</p>' for i in range(745))
         doc_xml = (
             '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
             f'<h1 id="h2">其余</h1>{long_existing}'
@@ -829,20 +866,64 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
         with self.assertRaises(SystemExit) as ctx:
             m.write_section("目标页", sec_file, heading="章节")
-        self.assertIn("anti_append_bloat", str(ctx.exception))
+        self.assertIn("hard_extreme_bloat", str(ctx.exception))
         self.assertEqual(m.cli.call_count, 1)
 
+        # L0 orphan fragment aborts write_section before docs +update
+        sec_file.write_text("<h1>章节</h1><p>不是。</p>", encoding="utf-8")
         m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
         with self.assertRaises(SystemExit) as ctx:
-            m.upsert_table_row("目标页", "k2", ["k2", "v2，不代表全部场景。"])
-        self.assertIn("anti_disclaimer", str(ctx.exception))
+            m.write_section("目标页", sec_file, heading="章节")
+        self.assertIn("hard_orphan_fragment", str(ctx.exception))
         self.assertEqual(m.cli.call_count, 1)
+
+        # L0 table cell bloat aborts upsert_table_row before docs +update
+        m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
+        with self.assertRaises(SystemExit) as ctx:
+            m.upsert_table_row("目标页", "k2", ["k2", "超" * 655])
+        self.assertIn("hard_extreme_bloat", str(ctx.exception))
+        self.assertEqual(m.cli.call_count, 1)
+
+        # L1 soft warnings do not block write_section; docs +update executes and prints [lint-warn]
+        short_doc_xml = (
+            '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
+            '<table id="tbl1"><thead><tr><th>配置</th><th>指标</th></tr></thead>'
+            "<tbody><tr><td><p>k1</p></td><td><p>v1</p></td></tr></tbody></table>"
+        )
+        sec_file.write_text(f"<h1>章节</h1><p>{'长' * 270}</p><p>结论成立，不能外推到未测平台。</p>", encoding="utf-8")
+        calls = []
+
+        def ok_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 2, "content": short_doc_xml}}
+            return {"revision_id": 3, "warnings": []}
+
+        m.cli = ok_cli
+        with redirect_stdout(StringIO()) as out:
+            m.write_section("目标页", sec_file, heading="章节")
+        ws_out = out.getvalue()
+        self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls))
+        self.assertIn("写入完成：目标页.md", ws_out)
+        self.assertIn("[lint-warn] [anti_disclaimer]", ws_out)
+        self.assertIn("[lint-warn] [anti_text_wall]", ws_out)
+        m.pull.assert_called_with(only=["tok1"], summary=True)
+
+        # L1 soft warning in upsert_table_row proceeds and prints [lint-warn]
+        calls.clear()
+        with redirect_stdout(StringIO()) as out:
+            m.upsert_table_row("目标页", "k2", ["k2", "v2，不能外推至全量流量。"])
+        tbl_out = out.getvalue()
+        self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls))
+        self.assertIn("表格追加行完成：目标页.md [k2]", tbl_out)
+        self.assertIn("[lint-warn] [anti_disclaimer]", tbl_out)
 
     def test_mirror_lint_markdown_scanning(self):
         m = mirror.Mirror(MIRROR_CONFIG, self.cache)
         docs = self.cache / "docs"
         nodes = {
             "clean": _node("Clean", path="Clean.md"),
+            "warn": _node("WarnOnly", path="WarnOnly.md"),
             "stub": {**_node("SheetStub", path="SheetStub.md"), "type": "sheet"},
             "arch": _node("Old", path="历史归档/Old.md"),
             "cold": _node("Nov", path="论文/每日导读/2026-11/2026-11-06.md"),
@@ -859,41 +940,129 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             "| 主题 | 按任务查找 |\n|-|-|\n"
             "| [入口](https://a) | [子页1](https://b) · [子页2](https://c) |\n",
         )
+        mirror.atomic_write_text(
+            docs / "WarnOnly.md",
+            "---\ntitle: WarnOnly\n---\n\n# 原因分析\n\n可能有三个原因：\n\n"
+            + f"{'长' * 270}\n\n"
+            + "实验通过，不能外推到生产；先猜一猜结果。\n\n"
+            + "| 页面 | 内容摘要 |\n|-|-|\n"
+            + f"| 索引 | {'超' * 195} |\n",
+        )
         mirror.atomic_write_text(docs / "SheetStub.md", "本轮未验证\n")
-        mirror.atomic_write_text(docs / "历史归档/Old.md", "历史说明，不能外推。\n" + "内容行\n" * 490)
+        mirror.atomic_write_text(docs / "历史归档/Old.md", "历史说明，不能外推。\n\n" + "- 内容行\n" * 860)
         mirror.atomic_write_text(docs / "论文/每日导读/2026-11/2026-11-06.md", "仅用于筛选。\n")
         mirror.atomic_write_text(
             docs / "Bad.md",
             "---\ntitle: Bad\n---\n\n# 为什么失败\n\n不是。\n\n"
-            + f"{'长' * 245}\n\n"
-            + "实验通过，不代表线上稳定；先猜一猜结果。\n\n"
+            + "实验通过，不代表线上稳定。\n\n"
             + "| 页面 | 内容摘要 |\n|-|-|\n"
-            + f"| 索引 | {'超' * 195} |\n",
+            + f"| 索引 | {'超' * 385} |\n",
         )
 
         with redirect_stdout(StringIO()) as out:
             m.lint(only=["Clean"])
         self.assertIn("lint clean (1 pages)", out.getvalue())
 
+        # Default mode passes L1-only pages with exit 0; --strict exits 1
+        with redirect_stdout(StringIO()) as out:
+            m.lint(only=["WarnOnly"])
+        warn_out = out.getvalue()
+        self.assertIn("[L1-warn] WarnOnly.md: [anti_disclaimer]", warn_out)
+        self.assertIn("[L1-warn] WarnOnly.md: [anti_text_wall]", warn_out)
+        self.assertIn("[L1-warn] WarnOnly.md: [anti_fragment_and_quiz]", warn_out)
+        self.assertIn("[L1-warn] WarnOnly.md: [anti_fat_cell]", warn_out)
+        self.assertIn("lint passed with", warn_out)
+        self.assertIn("(1 pages)", warn_out)
+
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            m.lint(only=["WarnOnly"], strict=True)
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("lint failed (strict)", out.getvalue())
+
+        # L0 errors fail even in default mode
         with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
             m.lint()
         self.assertEqual(ctx.exception.code, 1)
         output = out.getvalue()
-        self.assertIn("Bad.md: [anti_disclaimer]", output)
-        self.assertIn("Bad.md: [anti_text_wall]", output)
-        self.assertIn("Bad.md: [anti_fragment_and_quiz]", output)
-        self.assertIn("Bad.md: [anti_fat_cell]", output)
+        self.assertIn("[L0-error] Bad.md: [hard_orphan_fragment]", output)
+        self.assertIn("[L0-error] Bad.md: [hard_extreme_bloat]", output)
+        self.assertIn("[L1-warn] Bad.md: [anti_disclaimer]", output)
         self.assertNotIn("SheetStub.md", output)
         self.assertNotIn("历史归档/Old.md", output)
         self.assertNotIn("2026-11-06.md", output)
 
-        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
-            m.lint(include_archive=True)
-        self.assertEqual(ctx.exception.code, 1)
+        # Archive pages are exempt from both anti_append_bloat and hard_extreme_bloat
+        with redirect_stdout(StringIO()) as out:
+            m.lint(only=["Old", "Nov"], include_archive=True)
         arch_out = out.getvalue()
-        self.assertIn("历史归档/Old.md: [anti_disclaimer]", arch_out)
-        self.assertNotIn("历史归档/Old.md: [anti_append_bloat]", arch_out)
-        self.assertIn("2026-11-06.md: [anti_disclaimer]", arch_out)
+        self.assertIn("[L1-warn] 历史归档/Old.md: [anti_disclaimer]", arch_out)
+        self.assertNotIn("anti_append_bloat", arch_out)
+        self.assertNotIn("hard_extreme_bloat", arch_out)
+        self.assertIn("[L1-warn] 论文/每日导读/2026-11/2026-11-06.md: [anti_disclaimer]", arch_out)
+        self.assertIn("lint passed with 2 warnings (2 pages)", arch_out)
+
+        # CLI main() lint default vs --strict exit codes
+        cfg_path = self.root / "lint_cfg.json"
+        cfg_path.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
+        with (
+            patch.object(mirror, "CONFIG", cfg_path),
+            patch.object(sys, "argv", ["mirror.py", "--mirror", str(self.cache), "lint", "--doc", "WarnOnly"]),
+            redirect_stdout(StringIO()) as out,
+        ):
+            mirror.main()
+        self.assertIn("lint passed with", out.getvalue())
+
+        with (
+            patch.object(mirror, "CONFIG", cfg_path),
+            patch.object(
+                sys, "argv", ["mirror.py", "--mirror", str(self.cache), "lint", "--doc", "WarnOnly", "--strict"]
+            ),
+            redirect_stdout(StringIO()),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            mirror.main()
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_lint_tiered_gate_exact_boundaries_and_md_bloat(self):
+        with self.assertRaises(SystemExit) as ctx:
+            mirror.lint_xml_payload("<p>unclosed")
+        self.assertIn("DocxXML 解析失败", str(ctx.exception))
+
+        self.assertRaises(SystemExit, mirror.lint_xml_payload, "<h2>结论</h2><p>  不 是 。 </p>", "普通页.md")
+        self.assertTrue(
+            any("anti_fragment_and_quiz" in w for w in mirror.lint_xml_payload("<h2>结论</h2><p>完全不可以。</p>"))
+        )
+        self.assertEqual(mirror.lint_xml_payload("<h2>结论</h2><p>完全没有问题呀。</p>"), [])
+
+        self.assertEqual(mirror.lint_xml_payload(f"<p>{'字' * 260}</p>"), [])
+        self.assertTrue(any("anti_text_wall" in w for w in mirror.lint_xml_payload(f"<p>{'字' * 261}</p>")))
+
+        xml_420 = "<ul>" + "".join(f"<li>{i}</li>" for i in range(420)) + "</ul>"
+        xml_750 = "<ul>" + "".join(f"<li>{i}</li>" for i in range(750)) + "</ul>"
+        self.assertEqual(mirror.lint_xml_payload(xml_420, page_path="普通页.md"), [])
+        self.assertTrue(any("anti_append_bloat" in w for w in mirror.lint_xml_payload(xml_750, page_path="普通页.md")))
+
+        def tbl(h1, h2, body):
+            return (
+                f"<table><thead><tr><th>{h1}</th><th>{h2}</th></tr></thead>"
+                f"<tbody><tr><td><p>A</p></td><td><p>{body}</p></td></tr></tbody></table>"
+            )
+
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tbl("页面", "摘要", "摘" * 380))))
+        self.assertRaises(SystemExit, mirror.lint_xml_payload, tbl("页面", "摘要", "摘" * 381))
+        links_8 = "".join(f'<a href="https://x/{i}">{i}</a>' for i in range(8))
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tbl("页面", "摘要", links_8))))
+
+        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tbl("配置", "指标", "数" * 650))))
+        self.assertRaises(SystemExit, mirror.lint_xml_payload, tbl("配置", "指标", "数" * 651))
+
+        self.assertEqual(mirror.find_markdown_lint_issues("- 行\n" * 480, page_path="普通页.md"), ([], []))
+        md_hard_850, md_soft_850 = mirror.find_markdown_lint_issues("- 行\n" * 850, page_path="普通页.md")
+        self.assertEqual(md_hard_850, [])
+        self.assertTrue(any("anti_append_bloat" in w for w in md_soft_850))
+        md_hard_851, md_soft_851 = mirror.find_markdown_lint_issues("- 行\n" * 851, page_path="普通页.md")
+        self.assertTrue(any("hard_extreme_bloat" in e for e in md_hard_851))
+        self.assertEqual(md_soft_851, [])
 
 
 class SessionArchiveChecks(unittest.TestCase):

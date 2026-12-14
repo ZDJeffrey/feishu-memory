@@ -414,40 +414,41 @@ def _sentence_snippet(text, start, end):
 
 
 def _check_prose_rules(prose_text, page_path="", prefix=""):
-    issues = []
+    warnings = []
     if not page_path.endswith("写作规范.md"):
         for m in DISCLAIMER_RE.finditer(prose_text):
             snippet = _sentence_snippet(prose_text, m.start(), m.end())
-            issues.append(
+            warnings.append(
                 f"{prefix}[anti_disclaimer] 命中免责词「{m.group(0)}」（片段：{snippet}）"
-                " — 直接正面陈述已验证条件或待验收范围，删除免责尾句"
+                " — 若非反直觉边界辨析，建议改为正面陈述已验证条件或待验收范围"
             )
     if "交互学习" not in page_path and not page_path.endswith("写作规范.md"):
         for m in QUIZ_RE.finditer(prose_text):
             snippet = _sentence_snippet(prose_text, m.start(), m.end())
-            issues.append(
+            warnings.append(
                 f"{prefix}[anti_fragment_and_quiz] 命中课堂猜谜腔「{m.group(0)}」（片段：{snippet}）"
                 " — 直接给出机制结论，仅在交互学习页保留引导提问"
             )
-    return issues
+    return warnings
 
 
 def _check_block_rules(block_items, prefix=""):
-    issues = []
+    hard_errors = []
+    soft_warnings = []
     run = []
 
     def flush_run():
         if len(run) >= 4:
-            issues.append(
+            soft_warnings.append(
                 f"{prefix}[anti_text_wall] 连续 {len(run)} 段超过 110 字且均无粗体"
                 f"（首段：{run[0][:45]}…）— 请在段首直给结论并用 <b>…</b> 标出关键结论或核心指标"
             )
         run.clear()
 
     for idx, (is_heading, is_para, text, has_bold) in enumerate(block_items):
-        if is_para and len(text) > 240 and not has_bold:
-            issues.append(
-                f"{prefix}[anti_text_wall] 单段 {len(text)} 字超过 240 字且无粗体"
+        if is_para and len(text) > 260 and not has_bold:
+            soft_warnings.append(
+                f"{prefix}[anti_text_wall] 单段 {len(text)} 字超过 260 字且无粗体"
                 f"（段首：{text[:45]}…）— 请在段首直给结论并用 <b>…</b> 标出关键结论或核心指标"
             )
         if is_para and len(text) > 110 and not has_bold:
@@ -456,41 +457,57 @@ def _check_block_rules(block_items, prefix=""):
             flush_run()
         if is_heading and idx + 1 < len(block_items) and block_items[idx + 1][1]:
             compact = re.sub(r"\s+", "", block_items[idx + 1][2])
-            if (len(compact) <= 6 and compact.endswith("。")) or FRAGMENT_COLON_RE.match(compact):
-                issues.append(
-                    f"{prefix}[anti_fragment_and_quiz] 标题后紧跟断头残句「{compact}」"
+            if len(compact) <= 4 and compact.endswith("。"):
+                hard_errors.append(
+                    f"{prefix}[hard_orphan_fragment] 标题后紧跟截断残句「{compact}」 — 请用完整主谓宾结论句直接承接标题"
+                )
+            elif (len(compact) <= 6 and compact.endswith("。")) or FRAGMENT_COLON_RE.match(compact):
+                soft_warnings.append(
+                    f"{prefix}[anti_fragment_and_quiz] 标题后紧跟断头短句或悬空冒号「{compact}」"
                     " — 请用完整主谓宾结论句直接承接标题"
                 )
     flush_run()
-    return issues
+    return hard_errors, soft_warnings
 
 
 def _check_table_cells(header_cells, body_rows, table_idx, prefix=""):
-    issues = []
+    hard_errors = []
+    soft_warnings = []
     col_count = len(header_cells)
     header_text = " ".join(header_cells)
     is_index = 0 < col_count <= 3 and bool(INDEX_HEADER_RE.search(header_text))
-    char_limit = 190 if is_index else 320
+    hard_char_limit = 380 if is_index else 650
+    soft_char_limit = 190 if is_index else 320
     br_limit = 2 if is_index else 4
     kind = "索引表" if is_index else "技术表"
     for r_idx, row in enumerate(body_rows, 1):
         for c_idx, (cell_text, br_count, a_count) in enumerate(row, 1):
-            if len(cell_text) > char_limit:
-                issues.append(
+            if len(cell_text) > hard_char_limit:
+                hard_errors.append(
+                    f"{prefix}[hard_extreme_bloat] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
+                    f"文本 {len(cell_text)} 字超过硬上限 {hard_char_limit}（{cell_text[:35]}…）"
+                )
+            elif len(cell_text) > soft_char_limit:
+                soft_warnings.append(
                     f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                    f"文本 {len(cell_text)} 字超过上限 {char_limit}（{cell_text[:35]}…）"
+                    f"文本 {len(cell_text)} 字超过推荐上限 {soft_char_limit}（{cell_text[:35]}…）"
                 )
             if br_count > br_limit:
-                issues.append(
+                soft_warnings.append(
                     f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
                     f"含 {br_count} 个 <br> 超过上限 {br_limit}"
                 )
-            if is_index and a_count > 4:
-                issues.append(
+            if is_index and a_count > 8:
+                hard_errors.append(
+                    f"{prefix}[hard_extreme_bloat] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
+                    f"含 {a_count} 个链接超过硬上限 8"
+                )
+            elif is_index and a_count > 4:
+                soft_warnings.append(
                     f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
                     f"含 {a_count} 个链接超过上限 4"
                 )
-    return issues
+    return hard_errors, soft_warnings
 
 
 def _sanitize_xml_for_parse(xml_text):
@@ -536,18 +553,37 @@ def _block_logical_lines(block):
     return 1
 
 
+def _check_page_bloat(logical_lines, page_path, soft_limit, hard_limit, label, prefix=""):
+    if "历史归档/" in page_path or page_path.endswith(BLOAT_EXEMPT_SUFFIXES):
+        return [], []
+    if logical_lines > hard_limit:
+        return [
+            f"{prefix}[hard_extreme_bloat] {label} {logical_lines} 超过硬上限 {hard_limit}"
+            " — 极端膨胀：请破坏性合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页"
+        ], []
+    if logical_lines > soft_limit:
+        return [], [
+            f"{prefix}[anti_append_bloat] {label} {logical_lines} 超过推荐上限 {soft_limit}"
+            " — 建议评估合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页"
+        ]
+    return [], []
+
+
 def find_xml_lint_issues(xml_text, page_path="", full_blocks_after=None):
-    """Collect all writing-gate violations for a DocxXML payload."""
+    """Collect (hard_errors, soft_warnings) for a DocxXML payload."""
     parsed = _parse_xml_blocks(xml_text)
     top_blocks = [b for b in parsed if b.tag != "title"]
     prose = "\n".join(_extract_xml_prose(b) for b in top_blocks)
-    issues = _check_prose_rules(prose, page_path=page_path)
+    hard_errors = []
+    soft_warnings = _check_prose_rules(prose, page_path=page_path)
 
     block_items = [
         (bool(HEADING.match(b.tag)), b.tag == "p", "".join(b.itertext()).strip(), b.find(".//b") is not None)
         for b in top_blocks
     ]
-    issues.extend(_check_block_rules(block_items))
+    block_hard, block_soft = _check_block_rules(block_items)
+    hard_errors.extend(block_hard)
+    soft_warnings.extend(block_soft)
 
     table_idx = 0
     for block in top_blocks:
@@ -567,26 +603,26 @@ def find_xml_lint_issues(xml_text, page_path="", full_blocks_after=None):
                 ]
                 if row:
                     body_rows.append(row)
-            issues.extend(_check_table_cells(header_cells, body_rows, table_idx))
+            tbl_hard, tbl_soft = _check_table_cells(header_cells, body_rows, table_idx)
+            hard_errors.extend(tbl_hard)
+            soft_warnings.extend(tbl_soft)
 
-    if "历史归档/" not in page_path and not page_path.endswith(BLOAT_EXEMPT_SUFFIXES):
-        blocks_for_size = (
-            top_blocks if full_blocks_after is None else [b for b in full_blocks_after if b.tag != "title"]
-        )
-        logical_lines = sum(_block_logical_lines(b) for b in blocks_for_size)
-        if logical_lines > 420:
-            issues.append(
-                f"[anti_append_bloat] 文档逻辑行数 {logical_lines} 超过上限 420"
-                " — 单页规模超限：请破坏性合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页，禁止末尾追加流水账"
-            )
-    return issues
+    blocks_for_size = top_blocks if full_blocks_after is None else [b for b in full_blocks_after if b.tag != "title"]
+    logical_lines = sum(_block_logical_lines(b) for b in blocks_for_size)
+    bloat_hard, bloat_soft = _check_page_bloat(logical_lines, page_path, 420, 750, "文档逻辑行数")
+    hard_errors.extend(bloat_hard)
+    soft_warnings.extend(bloat_soft)
+    return hard_errors, soft_warnings
 
 
 def lint_xml_payload(xml_text, page_path="", full_blocks_after=None):
-    """Hard pre-write gate: abort with sys.exit when a DocxXML payload violates any writing rule."""
-    issues = find_xml_lint_issues(xml_text, page_path=page_path, full_blocks_after=full_blocks_after)
-    if issues:
-        sys.exit("DocxXML 写作门禁未通过，已中止写入：\n" + "\n".join(f"- {item}" for item in issues))
+    """Tiered pre-write gate: abort with sys.exit on L0 hard errors and return L1 soft warnings."""
+    hard_errors, soft_warnings = find_xml_lint_issues(
+        xml_text, page_path=page_path, full_blocks_after=full_blocks_after
+    )
+    if hard_errors:
+        sys.exit("DocxXML L0 安全门禁未通过，已中止写入：\n" + "\n".join(f"- {item}" for item in hard_errors))
+    return soft_warnings
 
 
 def _md_plain_text(raw):
@@ -617,7 +653,8 @@ def find_markdown_lint_issues(md_text, page_path=""):
     lines = body.splitlines()
     prose_lines = []
     top_blocks = []
-    table_issues = []
+    table_hard = []
+    table_soft = []
     para_buf = []
     table_idx = 0
     logical_lines = 0
@@ -745,7 +782,9 @@ def find_markdown_lint_issues(md_text, page_path=""):
                 if row:
                     body_rows.append(row)
                 i += 1
-            table_issues.extend(_check_table_cells(header_cells, body_rows, table_idx, prefix=prefix))
+            tbl_hard, tbl_soft = _check_table_cells(header_cells, body_rows, table_idx, prefix=prefix)
+            table_hard.extend(tbl_hard)
+            table_soft.extend(tbl_soft)
             continue
 
         heading_m = MD_HEADING_RE.match(stripped)
@@ -766,16 +805,17 @@ def find_markdown_lint_issues(md_text, page_path=""):
 
     flush_para()
 
-    issues = _check_prose_rules("\n".join(prose_lines), page_path=page_path, prefix=prefix)
-    issues.extend(table_issues)
-    issues.extend(_check_block_rules(top_blocks, prefix=prefix))
+    hard_errors = list(table_hard)
+    soft_warnings = _check_prose_rules("\n".join(prose_lines), page_path=page_path, prefix=prefix)
+    soft_warnings.extend(table_soft)
+    block_hard, block_soft = _check_block_rules(top_blocks, prefix=prefix)
+    hard_errors.extend(block_hard)
+    soft_warnings.extend(block_soft)
 
-    if "历史归档/" not in page_path and not page_path.endswith(BLOAT_EXEMPT_SUFFIXES) and logical_lines > 480:
-        issues.append(
-            f"{prefix}[anti_append_bloat] 文档逻辑非空行数 {logical_lines} 超过上限 480"
-            " — 单页规模超限：请破坏性合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页，禁止末尾追加流水账"
-        )
-    return issues
+    bloat_hard, bloat_soft = _check_page_bloat(logical_lines, page_path, 480, 850, "文档逻辑非空行数", prefix=prefix)
+    hard_errors.extend(bloat_hard)
+    soft_warnings.extend(bloat_soft)
+    return hard_errors, soft_warnings
 
 
 def redact_secrets(text):
@@ -1485,7 +1525,7 @@ class Mirror:
         payload_blocks = _parse_xml_blocks(raw_xml)
         payload_body = [b for b in payload_blocks if b.tag != "title"]
         full_blocks_after = payload_body if replace_all else blocks[:idx] + payload_body + blocks[end:]
-        lint_xml_payload(raw_xml, page_path=entry["path"], full_blocks_after=full_blocks_after)
+        lint_warnings = lint_xml_payload(raw_xml, page_path=entry["path"], full_blocks_after=full_blocks_after)
 
         with tempfile.TemporaryDirectory(prefix="feishu-sec-") as td:
             prepared_xml = prepare_mermaid_files(raw_xml, td)
@@ -1508,6 +1548,8 @@ class Mirror:
             )
         warnings = res.get("warnings") or []
         print(f"写入完成：{entry['path']} (base rev {rev}, warnings={warnings})")
+        for item in lint_warnings:
+            print(f"[lint-warn] {item}")
         self.pull(only=[token], summary=True)
 
     def upsert_table_row(self, page, key, cells, heading=None, expected_rev=None, force_latest=False):
@@ -1567,7 +1609,7 @@ class Mirror:
             tbody.append(new_tr)
 
         table_xml = ET.tostring(clone, encoding="unicode")
-        lint_xml_payload(table_xml, page_path=entry["path"])
+        lint_warnings = lint_xml_payload(table_xml, page_path=entry["path"])
         with tempfile.TemporaryDirectory(prefix="feishu-tbl-") as td:
             (Path(td) / "_table.xml").write_text(table_xml, encoding="utf-8")
             res = self.cli(
@@ -1591,9 +1633,11 @@ class Mirror:
         print(
             f"表格{action}完成：{entry['path']} [{target_key}] (base rev {rev}, warnings={res.get('warnings') or []})"
         )
+        for item in lint_warnings:
+            print(f"[lint-warn] {item}")
         self.pull(only=[token], summary=True)
 
-    def lint(self, only=(), scopes=(), include_archive=False):
+    def lint(self, only=(), scopes=(), include_archive=False, strict=False):
         entries = self.manifest["nodes"]
         docs_dir = self.root / "docs"
         if only:
@@ -1623,19 +1667,31 @@ class Mirror:
             (e for e in targets if (docs_dir / e["path"]).is_file()),
             key=lambda e: e["path"],
         )
-        all_issues = []
+        all_hard = []
+        all_soft = []
         bad_pages = 0
         for entry in targets:
             text = (docs_dir / entry["path"]).read_text(encoding="utf-8")
-            page_issues = find_markdown_lint_issues(text, page_path=entry["path"])
-            if page_issues:
+            page_hard, page_soft = find_markdown_lint_issues(text, page_path=entry["path"])
+            if page_hard or page_soft:
                 bad_pages += 1
-                all_issues.extend(page_issues)
-        for line in all_issues:
-            print(line)
-        if all_issues:
-            print(f"lint failed: {len(all_issues)} issues in {bad_pages}/{len(targets)} pages")
+                all_hard.extend(page_hard)
+                all_soft.extend(page_soft)
+        for line in all_hard:
+            print(f"[L0-error] {line}")
+        for line in all_soft:
+            print(f"[L1-warn] {line}")
+        if all_hard:
+            print(
+                f"lint failed: {len(all_hard)} L0 errors, {len(all_soft)} L1 warnings in {bad_pages}/{len(targets)} pages"
+            )
             sys.exit(1)
+        if all_soft:
+            if strict:
+                print(f"lint failed (strict): {len(all_soft)} L1 warnings in {bad_pages}/{len(targets)} pages")
+                sys.exit(1)
+            print(f"lint passed with {len(all_soft)} warnings ({len(targets)} pages)")
+            return
         print(f"lint clean ({len(targets)} pages)")
 
     def _ensure_sessions_folder(self, create=True):
@@ -1904,6 +1960,7 @@ def main():
     lint_p.add_argument(
         "--include-archive", action="store_true", help="Include 历史归档/ and 论文/每日导读/2026-11/ cold archives."
     )
+    lint_p.add_argument("--strict", action="store_true", help="Treat L1 soft warnings as errors and exit with code 1.")
 
     arch_p = sub.add_parser("archive-session", help="Sanitize and upload an agent session transcript to Drive.")
     arch_p.add_argument("--transcript", type=Path, help="Explicit path to transcript .jsonl file.")
@@ -1967,7 +2024,12 @@ def main():
             force_latest=args.force_latest,
         )
     elif args.command == "lint":
-        mirror.lint(only=[_doc_query(d) for d in args.doc], scopes=args.scope, include_archive=args.include_archive)
+        mirror.lint(
+            only=[_doc_query(d) for d in args.doc],
+            scopes=args.scope,
+            include_archive=args.include_archive,
+            strict=args.strict,
+        )
     elif args.command == "archive-session":
         mirror.archive_session(
             transcript=args.transcript,

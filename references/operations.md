@@ -18,9 +18,9 @@
 | `mirror.py pull --doc 页面` | 强制刷新指定页面（支持 token、URL、路径或标题，可重复） |
 | `mirror.py pull --summary` | 拉取全库所有未缓存或变更页面并输出简报 |
 | `mirror.py locate 页面 文字` | 定位标题对应章节可用于 `block_replace` 的 block 范围，标出无 ID 列表与原生画板 |
-| `mirror.py write-section --doc 页面 --heading 标题 --xml-file /tmp/sec.xml` | 单步原子替换目标章节（传 `--all` 整篇替换）：内置写前 Linter 硬门禁（拦截免责套话、零粗体文本墙、断头残句、过载单元格与单页超长膨胀），自动解析首尾顶层 block ID、抽离 `<whiteboard type="mermaid">`、保护原生嵌入资源并刷新单页缓存 |
-| `mirror.py upsert-table-row --doc 页面 [--heading 标题] --key 首列键 --cells-json '[...]'` | 按首列纯文本匹配更新或追加表格行，执行单元格容量 Linter 校验，完整保留原表 `<colgroup>` 列宽与现有样式属性并自动刷新单页缓存 |
-| `mirror.py lint [--doc 页面 \| --scope 目录 \| --all]` | 扫描本地缓存页面的可读性与结构门禁（默认跳过冷归档，传 `--include-archive` 全量检查），供局部块修补验收与周期性自动自愈巡检调用 |
+| `mirror.py write-section --doc 页面 --heading 标题 --xml-file /tmp/sec.xml` | 单步原子替换目标章节（传 `--all` 整篇替换）：内置两级写前门禁（**L0 硬拦截**资源误毁、标题下 ≤4 字截断残句、>750 逻辑行极端膨胀与 >380 字撑爆索引格；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与 >420 行拆页建议而不阻断写入），自动抽离 Mermaid 并刷新单页缓存 |
+| `mirror.py upsert-table-row --doc 页面 [--heading 标题] --key 首列键 --cells-json '[...]'` | 按首列纯文本匹配更新或追加表格行，执行 L0/L1 分级单元格检查，完整保留原表 `<colgroup>` 列宽与现有样式属性并自动刷新单页缓存 |
+| `mirror.py lint [--doc 页面 \| --scope 目录 \| --all] [--strict]` | 扫描本地缓存页面的分级质量门禁（默认仅 L0 硬错误返回非零退出码、L1 输出软告警；传 `--strict` 时 L1 一并按严格体检返回非零退出码） |
 | `mirror.py archive-session [--transcript 路径] [--session-id ID] [--platform 平台] [--project 项目]` | 响应“收尾至飞书中”口令：确定性提取会话对话与工具摘要、正则脱敏凭据后，按 `<YYYY-MM-DD>__<platform>__<session_id>.md` 幂等上传/覆盖至私有云盘 `Agent Sessions` 文件夹 |
 | `mirror.py list-sessions [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]` | 按日期区间查询私有云盘 `Agent Sessions` 下的归档会话清单，供每周一自动维护确定性拉取跨机增量 |
 
@@ -49,7 +49,7 @@
 - **禁止表外追加**：含索引表或状态表的页面，新增或变更必须直接修改表格内部；日常同主题更新允许直接重写合并章节。
 - **列表无 block ID**：替换范围两端均为具体 ID 时中间不能夹 `<ol>`/`<ul>`，需分段替换或以 `0`/`-1` 为端。
 - **原生资源保护**：`write-section` 检查目标章节，`upsert-table-row` 因需重建表格而检查整张目标表。遇到非 Mermaid 原生画板、附件、电子表格、Base 引用、HTML 或同步块时，按块 ID 修改相邻文字或按对象 ID 更新内容。不要用强制覆盖跳过保护。数据图、嵌入与交互见 [图表绘制与交互表达](visualization.md)。
-- **回读、门禁与刷新**：写入后检查 `warnings`，用 `--detail full` 核对样式；凡因保护原生资源而使用原生 `docs +update` 局部写回的页面，必须立即执行 `mirror.py pull --doc DOC` 与 `mirror.py lint --doc DOC` 确保通过门禁，严禁为绕过 Linter 而裸调 `docs +update`。
+- **回读、分级门禁与刷新**：写入后检查 `warnings` 与 `[lint-warn]` 提示，用 `--detail full` 核对样式；局部 `docs +update` 写回后执行 `mirror.py pull --doc DOC` 与 `mirror.py lint --doc DOC` 确认无 L0 结构损坏。
 
 ## 关系图：Mermaid 优先与画板适配
 
