@@ -34,6 +34,7 @@ description: 通过飞书 CLI 为具有本地工具的 Agent 提供远程记忆�
 | 流程演示、参数探索、自测 | 先判断读者的操作能揭示什么。静态表达难以说明时主动选用 [HTML5 交互设计](references/html5.md)，收尾时独立判断复用价值。 |
 | 实验对比、图表、看板、文档内预览 | 先读 [图表绘制与交互表达](references/visualization.md)，再按需读 Wiki《图表绘制与交互表达规范》及项目指标定义。共享计算优先 Sheets，静态关系图优先 Mermaid，正文注明联动、快照或教学模型。 |
 | 多 Agent 分工与跨平台桥接 | `Agent 记忆/模型能力与任务分配.md` 与 [Agent 协作](references/agent-collaboration.md)；显式跨平台点名时配合 `agent-bridge`（知识库 `agent-bridge.md`） |
+| 模型评测、定时任务选型与换代 | 读 Wiki《模型评测与升级规范》与《模型能力与任务分配》。区分原生与桥接调用，仅变更指定角色，按[Agent 协作](references/agent-collaboration.md#模型升级与定时任务)核对正式执行和对照运行。 |
 | 迁移已安装的技能源码 | 读 [迁移说明](README.md#迁移已安装的-git-源目录)，先预检已有软链和 Hook，核验目标目录的实际写权限。 |
 | 维护 feishu-memory 技能 | `记忆系统/建设指南.md` 的技能维护与发布章节 |
 | 项目接续或排障 | 目标根目录的二级概述页 → 相关子页面章节，或 `Debug 记录/` |

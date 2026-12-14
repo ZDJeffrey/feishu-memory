@@ -13,18 +13,24 @@
 
 | 原子行为 | 默认 Effort（`+1` 升档） | Antigravity 纯原生 | Codex 纯原生 | 跨平台混用（AGY 显式点名 GPT） | Claude Code |
 | --- | --- | --- | --- | --- | --- |
-| **`B1` 规划与可读定稿** | 主会话档位（高代价不可逆决策按需升档） | 主会话 Gemini 4 Carbon / Neon | 主会话 `gpt-6.2-astra` (`high`/`xhigh`) | **AGY 主会话 Carbon / Neon**（独占对外表达、终审合入与飞书写回） | `opus` / `sonnet` |
-| **`B2` 盲出方案 / 漏洞挑刺** | `high`（命中高复杂度信号升 `xhigh`；≤2 轮） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.2-astra` (`fork_turns=none`) | `agent-bridge` -> Codex `gpt-6.2-astra` (`-s read-only`) | `opus` |
-| **`B3` 核心模块攻坚** | `high`（仅首轮未过且收敛至 1–2 函数 `resume` 升 `xhigh`） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.2-sol` (`high`) | `agent-bridge` (`--new-worktree`) -> Codex `gpt-6.2-sol`（内部可调 `terra`/`luna`） | `opus` |
-| **`B4` 常规编码 / 画板** | `medium`（多状态联动/跨进程清理升 `high`） | 原生 `self` / `browser` (`flash`) | 原生 subagent `gpt-6.1-terra` (`medium`) | worktree 内由 `sol` 派 `terra`；独立周边/浏览器/L2 画板派 AGY 原生 `flash` | `sonnet` |
+| **`B1` 规划与可读定稿** | 主会话档位（高代价不可逆决策按需升档） | 主会话 Gemini 4 Carbon / Neon | 主会话 `gpt-6.3-astra`（定时任务默认 `high`，交互沿用用户档位） | **AGY 主会话 Carbon / Neon**（独占对外表达、终审合入与飞书写回） | `opus` / `sonnet` |
+| **`B2` 盲出方案 / 漏洞挑刺** | `high`（命中高复杂度信号升 `xhigh`；≤2 轮） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.3-astra` (`fork_turns=none`) | `agent-bridge` -> Codex `gpt-6.3-astra` (`-s read-only`) | `opus` |
+| **`B3` 核心模块攻坚** | `high`（仅首轮未过且收敛至 1–2 函数 `resume` 升 `xhigh`） | 原生 `self` (`pro` / `inherit`) | 原生 subagent `gpt-6.3-astra` (`high`) | `agent-bridge` (`--new-worktree`) -> Codex `gpt-6.3-astra`（内部可调 `terra`/`luna`） | `opus` |
+| **`B4` 常规编码 / 画板** | `medium`（多状态联动/跨进程清理升 `high`） | 原生 `self` / `browser` (`flash`) | 原生 subagent `gpt-6.1-terra` (`medium`) | worktree 内由 B3 的 Astra 派 `terra`；独立周边/浏览器/L2 画板派 AGY 原生 `flash` | `sonnet` |
 | **`B5` 代码消肿与独立验收** | `medium`（不升档；契约冲突交回主控） | 原生 `self` (`inherit`[Neon] / `pro`) | 原生 subagent `gpt-6.1-terra` (`medium`) | **AGY 原生 `self`** (`inherit`[Neon] / `pro` / `flash`) 进 worktree 消肿复跑 | `sonnet` |
 | **`B6` 批处理与大检索** | 锁死 `low`（永不升档） | 原生 `research` (`flash`) / `flash_lite` | 原生 subagent `gpt-6-luna` (`low`) | 大检索派 AGY 原生 `research` (`flash`)；跑测调 `luna` 或 `agent-bridge batch-run` | `haiku` |
 
 - **控制接口与封顶红线**：Antigravity `invoke_subagent` 仅接受 `Model: inherit | pro | flash | flash_lite`；Codex 与 Claude CLI 按上表显式指定思考强度。**`max` 与 `ultra` 严禁自动调用**，须经用户显式授权（桥接需传 `--user-approved-max`）。
 - **三项 `+1` 升档信号**：① 多线程/多进程锁序、分布式死锁或 CUDA Stream/Event/Graph 同步生命周期；② LP/调度最优性、显存对齐指针算术或 FP8/NVFP4 量化误差传播不变量；③ 基线档首轮实测未过且已排除语法/环境问题。
 
-## 防污染防火墙、并行拓扑与飞书边界
+## 模型升级与定时任务
 
-1. **单向防污染与反防御底线**：`gpt-6.2-astra` 的高密度电报体输出一律定性为机器间工程原料，严禁原样转呈用户或直写飞书；`gpt-6.2-sol` 编码强套《代码规范》反防御四底线（禁无依据 `except Exception`、静默 fallback、废弃兼容 shim 与大块注释），超 120 行 diff 必经原生 `B5` 消肿。
+- 模型评测、任务迁移和回退前读取 Wiki《模型评测与升级规范》。以《模型能力与任务分配》为当前分工依据，换代时只调整目标平台与角色。在 Codex 原生模式中分别验证 B1、B2、B3，混用时检查桥接的 `blind-plan`、`review`、`core-implement` 及旧会话 `resume`。主控、验收和工具权限沿用宿主分工。
+- 自动执行时用受版本管理的任务配置显式指定模型与思考强度，核对执行环境与改派记录。为论文推荐做对照时冻结候选集、截止时间、可读原文、偏好与反馈，候选模型仅在隔离区生成比较稿。正式写入和推送只由现役任务完成。
+- 周度维护检查可用型号与档位。只在有明确候选或回归问题时组织对照，记录开销、质量、失败案例与适用角色。用户已指定的换代按其范围执行，其他替换提交用户确认。新任务和自动回退只用现役型号，存档中的旧型号仅用于追溯。
+
+## 交付、并行与飞书写回
+
+1. **定稿与验收**。主控对外定稿并核实来源、假设与适用条件。独立审查给出具体触发条件，编码按《代码规范》处理异常和兼容性。超过 120 行 diff 时由宿主原生 B5 独立复跑。跨平台执行者将结果交还主控，沿用原有写回边界。
 2. **两层混合并行、零轮询与单窗口提权**：跨模块正交任务按 `1 任务 = 1 独立 git worktree = 1 桥接进程` 异步扇出（全局活跃 ≤3 路，失败冷却 300 s，`AGENT_BRIDGE_ACTIVE=1` 阻断跨平台回环）。Antigravity 与 Claude Code 发起后台任务后**直接推进独立工作或结束回合等待反应式唤醒**，Codex 使用 `wait_agent({timeout_ms: 60000})` 静默续等，严禁轮询。桥接调用禁 `--dangerously-bypass*`，锁死 `-s read-only | workspace-write`；确需越界操作时按契约输出 `[NEEDS_APPROVAL]` 退出并保留 `session_id`，由主控在唯一主窗口请示用户后 `resume` 续跑。
 3. **显式上下文传递与并发纪律**：派发子 Agent 时显式传递目标、改动白名单、验收命令、`feishu-memory` 已启用状态及本地缓存文档路径（跨平台用 `/tmp/task-*.md` 指针传参，过程日志落盘 `/tmp`）；子 Agent 复用父会话本地缓存，不重复全库同步。不同飞书页面支持多会话并发，同一本地文件或同一飞书页面保持单一写入者；所有飞书草稿与中间资源统一放在系统临时目录。
