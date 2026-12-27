@@ -16,7 +16,7 @@ cd feishu-memory
 python3 scripts/install.py
 ```
 
-`install.py` 默认将 Codex、Antigravity 与 Claude Code 的技能目录通过符号链接指向当前本地克隆仓库（支持 `--copy` 回退复制模式），幂等注册 Fail-Open 上下文压缩恢复 Hook（支持 `--no-hooks` 跳过、`--uninstall-hooks` 一键卸载），并在 `~/.codex/rules/feishu-memory.rules` 安装 `lark-cli` 与 `mirror.py` 的 `execpolicy` 免审放行规则（支持 `--no-rules` 跳过；消除沙箱提权触发的 `codex-auto-review` Guardian 模型税），不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。使用时在对话中显式引入 `/feishu-memory` 或 `$feishu-memory`。
+`install.py` 默认将 Codex、Antigravity 与 Claude Code 的技能目录通过符号链接指向当前本地克隆仓库（支持 `--copy` 回退复制模式，完整拷贝 `feishu_memory/` 包与脚本资源），幂等注册 Fail-Open 上下文压缩恢复 Hook（支持 `--no-hooks` 跳过、`--uninstall-hooks` 一键卸载），并在 `~/.codex/rules/feishu-memory.rules` 安装 `lark-cli`、`lark_mem.py` 与 `html5_check.py` 的 `execpolicy` 免审放行规则（支持 `--no-rules` 跳过；消除沙箱提权触发的 `codex-auto-review` Guardian 模型税），不修改 `AGENTS.md`、`CLAUDE.md` 或 `codex.md`。使用时在对话中显式引入 `/feishu-memory` 或 `$feishu-memory`。
 
 ### 迁移已安装的 Git 源目录
 
@@ -36,16 +36,17 @@ python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory" --apply
 ## 核心流程
 
 1. **首次配置**：按 [首次配置](references/setup.md) 安装 `lark-cli`、绑定 App ID 并完成浏览器授权，自动连接“知识与协作入口”并写入 `~/.config/feishu-memory/config.json`。
-2. **秒级启动与多机同步**：主 Agent 运行 `python3 scripts/mirror.py sync`，并行同步目录元数据、更新核心规范页、生成本地 `TREE.md`，并按 24 小时周期执行非阻塞 Git 快进更新与 `lark-cli` 被动版本感知；进入具体项目时运行 `mirror.py pull --scope <目录>` 懒加载目标子树。
+2. **秒级启动与多机同步**：主 Agent 运行 `python3 scripts/lark_mem.py sync`，并行同步目录元数据、更新核心规范页、生成本地 `TREE.md` 并输出被动 `lark-cli` 版本感知（仅显式传 `--check-update` 时执行非阻塞 Git 快进更新）；进入具体项目时运行 `lark_mem.py pull --doc <页面>` 或 `pull --scope <目录>` 懒加载目标页面或子树。
 3. **压缩后按需重装**：仅在启用过 `feishu-memory` 的会话发生上下文压缩后，Fail-Open Hook 自动注入一次最近访问文档清单，引导 Agent 按当前阶段按需重读必要飞书规范并丢弃过期上下文。
-4. **增量/批量富 XML 写回、零重定向透传与软硬分级门禁**：修改既有页面优先用 `mirror.py dump-section --out /tmp/sec.xml` 导出逐行富 XML 并以 `edit_file` 局部修补（配合 `mirror.py lint --xml-file` 离线预检，避免整篇重吐 XML 浪费 Output Token 与翻查 `mirror.py` 源码），单页写回调 `write-section` / `upsert-table-row`，多页联动调 `mirror.py batch --spec-file /tmp/ops.json`，原始 CLI 落盘调 `mirror.py raw --out /tmp/res.json -- <args>`。写前内置分级门禁：**L0 硬拦截**仅阻断资源误毁、截断残句与 >750 逻辑行极端失控；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与常规篇幅偏长而不卡死正常写入。
-5. **受众三分流、会话归档与自动自愈**：按[学习与知识归纳](references/learning.md)将技术博客/系统设计人读正文、Base/Sheets 共享事实与 Agent 续接记忆解耦；发出“收尾至飞书中”口令时由 `mirror.py archive-session` 确定性脱敏归档会话至私有云盘 `Agent Sessions`，配合 `list-sessions` 与 `mirror.py lint --all` 支撑周一零点无人工介入知识库收敛自愈。
+4. **增量/批量富 XML 写回、零重定向透传与软硬分级门禁**：修改既有页面优先用 `lark_mem.py dump-section --out /tmp/sec.xml` 导出逐行富 XML 并以 `edit_file` 局部修补（配合 `lark_mem.py lint --xml-file` 离线预检，避免整篇重吐 XML 与翻查包源码），单页写回调 `write-section` / `upsert-table-row`，多页联动调 `lark_mem.py batch --spec-file /tmp/ops.json`，原始 CLI 落盘调 `lark_mem.py raw --out /tmp/res.json -- <args>`。写前内置分级门禁：**L0 硬拦截**仅阻断资源误毁、语法/版本冲突与 >750 逻辑行或胖单元格恶化；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与常规篇幅偏长而不卡死正常写入。
+5. **受众三分流、会话归档与自动自愈**：按[学习与知识归纳](references/learning.md)将技术博客/系统设计人读正文、Base/Sheets 共享事实与 Agent 续接记忆解耦；发出“收尾至飞书中”口令时由 `lark_mem.py archive-session` 确定性脱敏归档会话至私有云盘 `Agent Sessions`，配合 `list-sessions` 与 `lark_mem.py lint --all` 支撑周一零点无人工介入知识库收敛自愈。
 6. **安全红线**：永久物理删除无备份节点、跨项目搬移根目录树、修改对外分享权限及写入记忆 Wiki 与 `Agent Sessions` 之外的位置前必须取得用户确认。
 
 ## 验证
 
 ```bash
 python3 scripts/check.py
-python3 scripts/mirror.py lint --all
+python3 -m unittest discover -s tests
+python3 scripts/lark_mem.py lint --all
 lark-cli --profile agent-memory auth status --json --verify
 ```

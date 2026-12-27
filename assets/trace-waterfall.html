@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="use-iframe" content="true">
+<meta name="html-box-height-mode" content="auto">
+<meta name="description" content="沿共享时间轴查看 PAA 多流加载的依赖、关键路径与暴露等待，切换到 8×H20 查看独立实测锚点。">
+<title>多流时序与暴露等待</title>
+<style>
+* { box-sizing:border-box }
+:root {
+  color-scheme:light dark;
+  --bg:#fff; --ink:#172e43; --sub:#4e6275; --control:#485d73; --copy:#006e62;
+  --gather:#7043a3; --compute:#225aae; --stall:#a3440b;
+  --face:color-mix(in srgb,var(--ink) 5%,var(--bg));
+  --line:color-mix(in srgb,var(--ink) 17%,var(--bg));
+  --lane:152px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg:#121e29; --ink:#e6eff9; --sub:#b1c4d6; --control:#b3c5d9; --copy:#74e0c7;
+    --gather:#d8b3ff; --compute:#98bfff; --stall:#ffb279;
+  }
+}
+body { margin:0; color:var(--ink); background:var(--bg); font:14px/1.5 system-ui,-apple-system,"PingFang SC",sans-serif; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+main { max-width:1120px; margin:auto; padding:clamp(12px,2.6vw,24px) }
+h1,h2,p { margin:0 }
+h1 { margin:12px 0 4px; font-size:clamp(17px,2.6vw,21px) }
+h2 { font-size:14px }
+p,.metrics { color:var(--sub); font-size:13px }
+.flex { display:flex; flex-wrap:wrap; align-items:center; gap:5px 12px; justify-content:space-between }
+button,select { cursor:pointer; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; font:inherit; padding:6px 10px; max-width:100% }
+button[aria-pressed=true] { font-weight:650; background:var(--ink); color:var(--bg) }
+:focus-visible { outline:2px solid var(--compute); outline-offset:2px }
+label { display:flex; align-items:center; gap:5px; font-size:13px; cursor:pointer }
+input { margin:0; accent-color:var(--compute) }
+#tabs,.legend,.metrics { justify-content:flex-start }
+#tabs { gap:4px }
+.legend { margin:10px 0 0; font-size:12px; color:var(--sub) }
+.legend span::before { content:""; display:inline-block; background:var(--tone); width:12px; height:9px; margin-right:4px; border-radius:2px }
+section { padding-top:12px; margin-top:12px; border-top:1px solid var(--line) }
+.metrics b { color:var(--ink); white-space:nowrap; font-size:14px }
+.metrics .stall b { color:var(--stall) }
+.scale,.row { display:grid; grid-template-columns:var(--lane) minmax(0,1fr); gap:10px; align-items:center; font-size:12px; color:var(--sub) }
+.scale { margin:6px 0 1px }
+.ticks { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); font:12px/1.5 ui-monospace,monospace }
+.ticks span:nth-child(2) { text-align:center }
+.ticks span:last-child { text-align:right }
+.row { margin-top:4px; line-height:1.25 }
+.track { position:relative; background:var(--face); border-radius:4px }
+.guide { position:absolute; top:0; bottom:0; width:1px; background:var(--line) }
+.span { position:absolute; min-width:0; display:grid; place-items:center; height:26px; padding:0; border:0; border-radius:3px; background:var(--tone); color:var(--bg); font-size:12px; font-weight:650; white-space:nowrap; overflow:hidden; box-shadow:inset 0 0 0 1px var(--bg) }
+.span.stall { background:repeating-linear-gradient(120deg,var(--tone) 0 5px,color-mix(in srgb,var(--tone) 91%,var(--bg)) 5px 8px) }
+.highlight .critical::after { content:""; position:absolute; top:100%; left:0; right:0; height:2px; background:var(--ink) }
+.span[aria-current=true],.span:focus-visible { outline:2px solid var(--ink); outline-offset:0; z-index:1 }
+aside { background:var(--face); border-radius:8px; margin-top:14px; padding:10px 12px }
+select { font-size:13px; min-width:0 }
+#detail { margin-top:6px }
+#detail strong { font-size:14px; color:var(--ink) }
+footer { margin-top:10px; color:var(--sub); font-size:12px }
+@media (max-width:650px) {
+  :root { --lane:82px }
+  .row,.scale { gap:6px }
+  .row { min-height:36px }
+  .flex { gap:5px 8px }
+  .ticks { font-family:inherit }
+  .metrics { gap:4px 12px }
+}
+@media (max-width:340px) {
+  .row,.scale { grid-template-columns:minmax(0,1fr); gap:2px }
+  .row { margin-top:7px }
+}
+</style>
+</head>
+<body>
+<main>
+<div class="flex">
+  <div id="tabs" class="flex" role="group" aria-label="切换场景"></div>
+  <label><input type="checkbox" id="critical" checked>下划线标出关键路径</label>
+</div>
+<h1 id="title"></h1>
+<p id="context"></p>
+<div class="legend flex" id="legend"></div>
+<div id="chart" class="highlight"></div>
+<aside>
+  <div class="flex"><label for="pick">查看 Span 属性</label><select id="pick"></select></div>
+  <div id="detail"></div>
+</aside>
+<footer id="source"></footer>
+<noscript>启用 JavaScript 可逐段查看依赖。8×H20、K=0 时，Encoder 切至 DiT 的中位暴露停顿从 2,137.5 ms 降至 90.0 ms。</noscript>
+</main>
+<script id="trace-data" type="application/json">
+{"scenarios":[
+  {
+    "label":"分块重叠","title":"PAA 分块异步加载重叠 · 机制时间轴",
+    "unit":"格","context":"教学刻度表示顺序与重叠。锁定前缀后提前传入输入和常量，串行路径等全部权重就绪，PAA 只等当前模块的最后一个 ready_event。斜纹表示计算流暴露等待。",
+    "source":"《Persistent Arena Allocator 机制设计》 · c73bf16 · 机制示意",
+    "lanes":["Worker 控制","Compute Stream","Load Stream (H2D chunks)","NVLink Gather Stream"],
+    "series":["无重叠串行切换","PAA 256 MiB 分块 H2D + EventPool 模块级 Pre-hook 重叠"],
+    "spans":[
+      {"id":"s0","parentId":null,"series":0,"lane":0,"name":"prepare(region)","short":"锁","startMs":0,"durationMs":1,"category":"control","critical":true,"attrs":{"操作":"锁定权重前缀"}},
+      {"id":"s1","parentId":null,"series":0,"lane":2,"name":"输入与常量 H2D","short":"入","startMs":1,"durationMs":1,"category":"copy","critical":true,"attrs":{"顺序":"先传输入与常量"}},
+      {"id":"sw","parentId":null,"series":0,"lane":1,"name":"等待全部权重","short":"等待","startMs":1,"durationMs":7,"category":"stall","critical":false,"attrs":{"放行":"两块均完成 AllGather"}},
+      {"id":"sh1","parentId":null,"series":0,"lane":2,"name":"H2D ①","short":"①","startMs":2,"durationMs":2,"category":"copy","critical":true,"attrs":{"目标":"模块 ①"}},
+      {"id":"sg1","parentId":null,"series":0,"lane":3,"name":"AG ①","short":"①","startMs":4,"durationMs":1,"category":"gather","critical":true,"attrs":{"操作":"AllGather ① 完成，继续加载"}},
+      {"id":"sh2","parentId":null,"series":0,"lane":2,"name":"H2D ②","short":"②","startMs":5,"durationMs":2,"category":"copy","critical":true,"attrs":{"目标":"模块 ②"}},
+      {"id":"sg2","parentId":null,"series":0,"lane":3,"name":"AG ②","short":"②","startMs":7,"durationMs":1,"category":"gather","critical":true,"attrs":{"操作":"AllGather ② 完成，放行计算"}},
+      {"id":"sc1","parentId":null,"series":0,"lane":1,"name":"模块 ①","short":"①","startMs":8,"durationMs":3,"category":"compute","critical":true,"attrs":{"依赖":"全部权重就绪"}},
+      {"id":"sc2","parentId":null,"series":0,"lane":1,"name":"模块 ②","short":"②","startMs":11,"durationMs":3,"category":"compute","critical":true,"attrs":{"依赖":"模块 ① 计算结束"}},
+      {"id":"sr","parentId":null,"series":0,"lane":0,"name":"release()","short":"释","startMs":14,"durationMs":1,"category":"control","critical":true,"attrs":{"操作":"设备同步后清理缓存"}},
+      {"id":"p0","parentId":null,"series":1,"lane":0,"name":"prepare(region)","short":"锁","startMs":0,"durationMs":1,"category":"control","critical":true,"attrs":{"操作":"锁定权重前缀"}},
+      {"id":"p1","parentId":null,"series":1,"lane":2,"name":"输入与常量 H2D","short":"入","startMs":1,"durationMs":1,"category":"copy","critical":true,"attrs":{"顺序":"提前传输输入与常量"}},
+      {"id":"pw","parentId":null,"series":1,"lane":1,"name":"Pre-hook 等待","short":"等","startMs":1,"durationMs":4,"category":"stall","critical":false,"attrs":{"放行":"模块 ① 只等自身最晚依赖 ready_event ①，无需等待模块 ②"}},
+      {"id":"ph1","parentId":null,"series":1,"lane":2,"name":"H2D ①","short":"①","startMs":2,"durationMs":2,"category":"copy","critical":true,"attrs":{"分块":"256 MiB","完成":"记录 H2D ready_event，允许 AG ①"}},
+      {"id":"pg1","parentId":null,"series":1,"lane":3,"name":"AG ①","short":"①","startMs":4,"durationMs":1,"category":"gather","critical":true,"attrs":{"完成":"AllGather 打点 ready_event ①","来源":"EventPool"}},
+      {"id":"ph2","parentId":null,"series":1,"lane":2,"name":"H2D ②","short":"②","startMs":4,"durationMs":2,"category":"copy","critical":false,"attrs":{"分块":"256 MiB","完成":"记录 H2D ready_event，允许 AG ②"}},
+      {"id":"pg2","parentId":null,"series":1,"lane":3,"name":"AG ②","short":"②","startMs":6,"durationMs":1,"category":"gather","critical":false,"attrs":{"完成":"AllGather 打点 ready_event ②","来源":"EventPool"}},
+      {"id":"pc1","parentId":null,"series":1,"lane":1,"name":"模块 ①","short":"①","startMs":5,"durationMs":3,"category":"compute","critical":true,"attrs":{"Pre-hook":"ready_event ① 已完成","并发":"H2D ② 与 AG ② 在计算期间推进"}},
+      {"id":"pc2","parentId":null,"series":1,"lane":1,"name":"模块 ②","short":"②","startMs":8,"durationMs":3,"category":"compute","critical":true,"attrs":{"Pre-hook":"ready_event ② 在模块 ① 结束前已完成，直接计算"}},
+      {"id":"pr","parentId":null,"series":1,"lane":0,"name":"release()","short":"释","startMs":11,"durationMs":1,"category":"control","critical":true,"attrs":{"操作":"设备同步后清理缓存，保留 EventPool 和热权重"}}
+    ]
+  },
+  {
+    "label":"8×H20 实测","title":"H3 Image 4MP SP8 Encoder→DiT 切换 · 8×H20 实测锚点",
+    "unit":"ms","context":"无层卸载（K=0）。切换的中位暴露停顿降低 23.8×，稳态 DiT 图重放较 eager 耗时下降 38.0%。各行独立从零计时，稳态耗时与切换停顿分别比较。",
+    "source":"《主显存编排与执行引擎》 · c73bf16 · 端到端实测锚点",
+    "lanes":["独立测点"],
+    "series":["切换 · 传统全量重建","切换 · PAA 在线图与分块恢复","稳态 DiT · 未图化 eager","稳态 DiT · 图重放"],
+    "spans":[
+      {"id":"rebuild","parentId":null,"series":0,"lane":0,"name":"全量重建","startMs":0,"durationMs":2137.5,"category":"stall","critical":false,"attrs":{"统计":"Encoder→DiT 中位暴露停顿"}},
+      {"id":"restore","parentId":null,"series":1,"lane":0,"name":"在线图与分块恢复","startMs":0,"durationMs":90.0,"category":"stall","critical":false,"attrs":{"统计":"Encoder→DiT 中位暴露停顿","对照":"全量重建"}},
+      {"id":"eager","parentId":null,"series":2,"lane":0,"name":"eager","startMs":0,"durationMs":1968.1,"category":"compute","critical":false,"attrs":{"统计":"稳态 DiT 耗时"}},
+      {"id":"graph","parentId":null,"series":3,"lane":0,"name":"图重放","startMs":0,"durationMs":1220.6,"category":"compute","critical":false,"attrs":{"统计":"稳态 DiT 耗时","对照":"未图化 eager"}}
+    ]
+  }
+]}
+</script>
+<script>
+(() => {
+  const {scenarios} = JSON.parse(document.getElementById('trace-data').textContent);
+  const tabs = document.getElementById('tabs'), title = document.getElementById('title');
+  const context = document.getElementById('context'), source = document.getElementById('source');
+  const critical = document.getElementById('critical'), chart = document.getElementById('chart');
+  const legend = document.getElementById('legend'), detail = document.getElementById('detail');
+  const pick = document.getElementById('pick');
+  const categories = new Map(Object.entries({control:'控制',copy:'H2D',gather:'AllGather',compute:'计算',stall:'暴露等待'}));
+  const end = span => span.startMs + span.durationMs;
+  const ms = new Intl.NumberFormat('en-US',{minimumFractionDigits:1,maximumFractionDigits:6});
+  const format = (n,unit) => (unit==='ms' ? ms.format(n) : n)+' '+unit;
+  function add(parent,tag,cls,text) {
+    const node = document.createElement(tag);
+    node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  function validate(scene) {
+    const byId = new Map();
+    const named = value => typeof value==='string' && value.trim().length>0;
+    for (const key of ['label','title','context','source']) {
+      if (!named(scene[key])) throw new TypeError(key+' 无效 '+scene[key]);
+    }
+    for (const key of ['series','lanes','spans']) {
+      const items = scene[key];
+      if (!Array.isArray(items) || !items.length || (key!=='spans' && !items.every(named))) {
+        throw new TypeError(key+' 无效 '+JSON.stringify(items));
+      }
+    }
+    if (!['ms','格'].includes(scene.unit)) throw new RangeError('未知单位 '+scene.unit);
+    for (const s of scene.spans) {
+      if (!named(s.id) || byId.has(s.id)) throw new TypeError('Span ID 缺失或重复 '+s.id);
+      if (!Number.isInteger(s.series) || !scene.series[s.series] || !Number.isInteger(s.lane) || !scene.lanes[s.lane]) {
+        throw new RangeError(s.id+' 无效方案或泳道 '+s.series+' / '+s.lane);
+      }
+      if (!Number.isFinite(s.startMs) || s.startMs<0 || !Number.isFinite(s.durationMs) || s.durationMs<=0 || !Number.isFinite(end(s))) {
+        throw new RangeError(s.id+' 无效区间 '+s.startMs+' + '+s.durationMs);
+      }
+      if (!named(s.name) || ('short' in s && !named(s.short)) || !categories.has(s.category) || typeof s.critical!=='boolean' ||
+          !s.attrs || typeof s.attrs!=='object' || Array.isArray(s.attrs)) {
+        throw new TypeError('Span 属性无效 '+JSON.stringify(s));
+      }
+      byId.set(s.id,s);
+    }
+    const checked = new Set();
+    for (const span of scene.spans) {
+      let s = span;
+      const path = new Set();
+      while (!checked.has(s.id)) {
+        if (path.has(s.id)) throw new RangeError('循环父链 '+s.id);
+        path.add(s.id);
+        if (s.parentId===null) break;
+        const parent = byId.get(s.parentId);
+        if (!parent || parent.series!==span.series) throw new RangeError(s.id+' 无效父 Span '+s.parentId);
+        s = parent;
+      }
+      for (const id of path) checked.add(id);
+    }
+    return byId;
+  }
+
+  // 同一等待可能由多条流同时记录，按区间并集只计一次。
+  function summarize(spans) {
+    const ordered = [...spans].sort((a,b)=>a.startMs-b.startMs);
+    let last = 0, covered = 0, stall = 0;
+    for (const span of ordered) {
+      last = Math.max(last,end(span));
+      if (span.category!=='stall') continue;
+      stall += Math.max(0,end(span)-Math.max(covered,span.startMs));
+      covered = Math.max(covered,end(span));
+    }
+    return {total:last-ordered[0].startMs,stall,last,ordered};
+  }
+
+  const bars = new Map();
+  let scene, byId, current;
+  function show(id) {
+    if (current) bars.get(current).removeAttribute('aria-current');
+    current = id;
+    bars.get(id).setAttribute('aria-current','true');
+    const s = byId.get(id);
+    const time = n => format(n,scene.unit);
+    detail.replaceChildren();
+    add(detail,'strong','',scene.series[s.series]+' · '+s.name);
+    add(detail,'p','',[scene.lanes[s.lane],categories.get(s.category),time(s.startMs)+' → '+time(end(s)),
+      '历时 '+time(s.durationMs),s.critical?'关键路径':'',s.parentId===null?'':'父级 '+byId.get(s.parentId).name].filter(Boolean).join(' · '));
+    for (const [name,value] of Object.entries(s.attrs)) add(detail,'p','',name+' · '+value);
+  }
+  function choose(id) {
+    pick.value = id;
+    show(id);
+  }
+  const sizing = new ResizeObserver(entries => {
+    for (const {target,contentRect} of entries) {
+      const s = byId.get(target.dataset.id);
+      const room = contentRect.width-2;
+      const fits = text => Array.from(text).reduce((n,c)=>n+(/[ -~]/.test(c)?8:13),0)<=room;
+      const short = s.short;
+      target.textContent = fits(s.name) ? s.name : short && fits(short) ? short : '';
+    }
+  });
+  function lane(parent,name,spans,limit) {
+    const row = add(parent,'div','row');
+    add(row,'span','',name);
+    const track = add(row,'div','track');
+    add(track,'i','guide').style.left = '50%';
+    const ends = [];
+    for (const span of spans) {
+      let level = ends.findIndex(t=>t<=span.startMs);
+      if (level===-1) level = ends.length;
+      ends[level] = end(span);
+      const bar = add(track,'button','span '+span.category+(span.critical?' critical':''));
+      bar.dataset.id = span.id;
+      bar.style.setProperty('--tone','var(--'+span.category+')');
+      bar.style.left = 100*(span.startMs/limit)+'%';
+      bar.style.width = 100*(span.durationMs/limit)+'%';
+      bar.style.top = (level*34+3)+'px';
+      bar.setAttribute('aria-label',name+' · '+span.name+' · '+format(span.durationMs,scene.unit));
+      bar.onmouseenter = () => show(span.id);
+      bar.onmouseleave = () => show(pick.value);
+      bar.onclick = () => choose(span.id);
+      bar.onfocus = () => choose(span.id);
+      bars.set(span.id,bar);
+      sizing.observe(bar);
+    }
+    track.style.height = Math.max(1,ends.length)*34+'px';
+  }
+  function drawSeries(stats,i,limit) {
+    const section = add(chart,'section','');
+    const head = add(section,'div','flex');
+    add(head,'h2','',scene.series[i]);
+    const metrics = add(head,'div','metrics flex');
+    add(add(metrics,'span','','总跨度 '),'b','',format(stats.total,scene.unit));
+    add(add(metrics,'span','stall','暴露等待 '),'b','',stats.stall ? format(stats.stall,scene.unit) : '—');
+    const scale = add(section,'div','scale');
+    add(scale,'span','','时间 / '+scene.unit);
+    const ticks = add(scale,'div','ticks');
+    for (const n of [0,limit/2,limit]) add(ticks,'span','',String(Number(n.toFixed(6))));
+    scene.lanes.forEach((name,j)=>lane(section,name,stats.ordered.filter(s=>s.lane===j),limit));
+    for (const s of stats.ordered) {
+      add(pick,'option','',scene.series[i]+' · '+s.name+' · '+format(s.durationMs,scene.unit)).value = s.id;
+    }
+  }
+  function switchTo(index) {
+    scene = scenarios[index];
+    byId = validate(scene);
+    sizing.disconnect();
+    bars.clear();
+    current = null;
+    for (const node of [chart,pick,legend]) node.replaceChildren();
+    Array.from(tabs.children).forEach((button,i)=>button.setAttribute('aria-pressed',i===index));
+    title.textContent = scene.title;
+    context.textContent = scene.context;
+    source.textContent = scene.source;
+    critical.disabled = !scene.spans.some(s=>s.critical);
+    critical.parentElement.style.display = critical.disabled ? 'none' : '';
+    for (const [category,label] of categories) {
+      if (scene.spans.some(s=>s.category===category)) {
+        add(legend,'span',category,label).style.setProperty('--tone','var(--'+category+')');
+      }
+    }
+    const plans = scene.series.map((name,i)=>{
+      const spans = scene.spans.filter(s=>s.series===i);
+      if (!spans.length) throw new RangeError('空方案 '+name);
+      return summarize(spans);
+    });
+    const limit = Math.max(...plans.map(plan=>plan.last));
+    plans.forEach((plan,i)=>drawSeries(plan,i,limit));
+    choose(scene.spans.find(s=>s.category==='stall')?.id ?? pick.value);
+  }
+  critical.onchange = () => chart.classList.toggle('highlight',critical.checked);
+  pick.onchange = () => show(pick.value);
+  if (!Array.isArray(scenarios) || !scenarios.length) throw new TypeError('scenarios 无效 '+JSON.stringify(scenarios));
+  scenarios.forEach((s,i)=>{
+    add(tabs,'button','',s.label).onclick = () => switchTo(i);
+  });
+  switchTo(0);
+})();
+</script>
+</body>
+</html>

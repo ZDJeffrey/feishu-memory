@@ -20,13 +20,15 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from install import HOOK_NAME, RULES_FILENAME
+from install import ALLOWED_SCRIPTS, HOOK_NAME, RULES_FILENAME, render_codex_rules
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 SKILL = "skills/feishu-memory"
 HOOK = "scripts/compact_hook.py"
+_LEGACY_RULES_MARKER = "mirror.py"
+_MANAGED_RULES_HEADER = "# Managed by feishu-memory/scripts/install.py"
 
 
 @dataclass
@@ -153,20 +155,24 @@ def _hook_edit(path: Path, platform: str, source: Path, target: Path) -> _Edit |
     return _Edit(path, original, updated)
 
 
-def _rules_edit(path: Path, source: Path, target: Path) -> _Edit | None:
+def _rules_edit(path: Path, source: Path, target: Path, codex_home: Path) -> _Edit | None:
     if path.is_symlink():
         raise RuntimeError(f"Will not replace a symlinked rules file: {path}")
     if not path.is_file():
         return None
     original = path.read_bytes()
-    old_mirror = str(source / "scripts/mirror.py")
-    new_mirror = str(target / "scripts/mirror.py")
-    updated = (
-        original.decode("utf-8")
-        .replace(json.dumps(old_mirror), json.dumps(new_mirror))
-        .replace(old_mirror, new_mirror)
-        .encode("utf-8")
-    )
+    text = original.decode("utf-8")
+    if _MANAGED_RULES_HEADER in text and _LEGACY_RULES_MARKER in text:
+        text = render_codex_rules(target, codex_home)
+    else:
+        for name in ALLOWED_SCRIPTS:
+            old_script = str(source / "scripts" / name)
+            new_script = str(target / "scripts" / name)
+            text = text.replace(json.dumps(old_script), json.dumps(new_script)).replace(old_script, new_script)
+        legacy_old = str(source / "scripts" / _LEGACY_RULES_MARKER)
+        legacy_new = str(target / "scripts/lark_mem.py")
+        text = text.replace(json.dumps(legacy_old), json.dumps(legacy_new)).replace(legacy_old, legacy_new)
+    updated = text.encode("utf-8")
     if updated == original:
         return None
     return _Edit(path, original, updated)
@@ -187,7 +193,7 @@ def _plan_edits(source: Path, target: Path) -> list[_Edit]:
         (codex / "hooks.json", partial(_hook_edit, platform="codex")),
         (gemini / "hooks.json", partial(_hook_edit, platform="agy")),
         (claude / "settings.json", partial(_hook_edit, platform="claude")),
-        (codex / "rules" / RULES_FILENAME, _rules_edit),
+        (codex / "rules" / RULES_FILENAME, partial(_rules_edit, codex_home=codex)),
     ]
     for path, make_edit in config_candidates:
         resolved = path.parent.resolve() / path.name
@@ -254,11 +260,23 @@ def _apply(source: Path, target: Path, edits: list[_Edit]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", type=Path, help="New checkout path. Its parent directory must exist.")
-    parser.add_argument(
-        "--apply", action="store_true", help="Apply the migration. The default is a read-only preflight."
+    parser = argparse.ArgumentParser(
+        prog="relocate.py",
+        description="原子迁移当前 feishu-memory Git 源目录，并同步重指各宿主技能软链接、Hook 与 Codex 放行规则。",
+        epilog="""\
+副作用边界与前置条件：
+  - 默认为只读预检（打印拟变更清单，不改任何文件或目录）；仅传 --apply 时执行原子迁移。
+  - 要求单工作树、Git 工作区干净、源与目标位于同一文件系统、目标父目录存在且目标路径未被占用。
+  - 迁移成功后在原路径保留指向新位置的软链接，并将旧版 feishu-memory.rules 平滑升级为 lark_mem.py + html5_check.py + wb_check.py。
+  - 任一替换阶段失败自动回滚仓库目录与所有已修改配置文件。
+退出码：0 成功或已在目标路径 | 1 前置检查或迁移失败 | 2 参数错误
+示例：
+  python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory"
+  python3 -B scripts/relocate.py "$HOME/Documents/feishu-memory" --apply""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("target", type=Path, help="迁移目标目录路径（其父目录必须已存在且目标未占用）。")
+    parser.add_argument("--apply", action="store_true", help="真正执行迁移；未传时仅运行只读预检。")
     args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]
     requested = args.target.expanduser()

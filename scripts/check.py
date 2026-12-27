@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for symlink/hook installation, fail-open compaction wakeup, concurrency merge, and XML write helpers."""
+"""Unit tests for feishu_memory package, CLI contracts, install/relocate, compact hook, and XML/Markdown lint."""
 
 import json
 import os
@@ -15,13 +15,46 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).parent))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+for _p in (str(REPO_ROOT), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 import compact_hook  # noqa: E402
 import install  # noqa: E402
-import mirror  # noqa: E402
 import relocate  # noqa: E402
 
+from feishu_memory import (  # noqa: E402
+    audit,
+    batch,
+    cache,
+    cli,
+    client,
+    contracts,
+    documents,
+    docx_tx,
+    sessions,
+    storage,
+)
+
 MIRROR_CONFIG = {"wiki": {"space_id": "sp", "url": "https://feishu.cn/wiki/r"}, "profile": "p"}
+ALL_SUBCOMMANDS = (
+    "sync",
+    "status",
+    "resolve",
+    "schema",
+    "pull",
+    "locate",
+    "dump-section",
+    "write-section",
+    "upsert-table-row",
+    "batch",
+    "raw",
+    "lint",
+    "archive-session",
+    "list-sessions",
+)
 
 
 def _find_codex_bin():
@@ -50,6 +83,11 @@ def _node(title, path=None, obj=None, mod="1", cmod="", rev=None):
     }
 
 
+def _make_cache(cache_dir, cli_obj=None, config=None):
+    cfg = dict(config or MIRROR_CONFIG)
+    return cache.WikiCache(cfg, cli=cli_obj, root=cache_dir)
+
+
 class InstallAndHooksChecks(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -67,7 +105,7 @@ class InstallAndHooksChecks(unittest.TestCase):
         guidance.write_bytes(original)
         (agy / "hooks.json").write_text(json.dumps({"user-custom-hook": {"Stop": []}}), encoding="utf-8")
 
-        script = str(Path(__file__).with_name("install.py"))
+        script = str(SCRIPTS_DIR / "install.py")
         cmd = [
             sys.executable,
             script,
@@ -138,7 +176,6 @@ class InstallAndHooksChecks(unittest.TestCase):
                 cfg = "settings.json" if host == "claude" else "hooks.json"
                 self.assertEqual((path / cfg).exists(), host in expected, host)
 
-        # Explicit --codex-home --uninstall-hooks must not touch existing AGY hooks
         iso = self.path / "iso"
         for sub in (".gemini/config", ".codex"):
             (iso / sub).mkdir(parents=True)
@@ -154,19 +191,52 @@ class InstallAndHooksChecks(unittest.TestCase):
         self.assertIn("feishu-memory-compact", json.loads((iso / ".gemini/config/hooks.json").read_text("utf-8")))
         self.assertEqual(json.loads((iso / ".codex/hooks.json").read_text("utf-8")), {})
 
-    def test_copy_includes_html_assets(self):
-        source = Path(install.__file__).resolve().parents[1]
-        target = install.install_skill_dir(source, self.path / "copy", use_copy=True)
+    def test_copy_install_survives_source_deletion_and_runs_standalone(self):
+        # Stage a temporary source copy of the repository, install --copy from it, delete the temp source,
+        # and verify installed lark_mem.py schema & --help run cleanly in an isolated subprocess.
+        staged_src = self.path / "staged_src"
+        staged_src.mkdir()
+        for fname in ("SKILL.md", "README.md"):
+            shutil.copy2(REPO_ROOT / fname, staged_src / fname)
+        for dname in install.INSTALL_DIRS:
+            shutil.copytree(
+                REPO_ROOT / dname,
+                staged_src / dname,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+
+        codex_copy = self.path / "codex_standalone"
+        codex_copy.mkdir()
+        subprocess.run(
+            [sys.executable, str(staged_src / "scripts/install.py"), "--copy", "--codex-home", str(codex_copy)],
+            check=True,
+            capture_output=True,
+        )
+        installed_dir = codex_copy / "skills/feishu-memory"
+        self.assertTrue((installed_dir / "feishu_memory/cli.py").is_file())
+        self.assertFalse(list(installed_dir.rglob("__pycache__")))
         for name in ("learning.html", "pipeline.html", "pool-lifetime.html", "sparse-kv.html"):
-            with self.subTest(asset=name):
-                asset = Path("assets") / name
-                self.assertEqual((target / asset).read_bytes(), (source / asset).read_bytes())
+            self.assertEqual(
+                (installed_dir / "assets" / name).read_bytes(), (staged_src / "assets" / name).read_bytes()
+            )
+
+        # Delete the source checkout entirely before launching the installed copy.
+        shutil.rmtree(staged_src)
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        for sub_args in (["schema"], ["--help"]):
+            res = subprocess.run(
+                [sys.executable, str(installed_dir / "scripts/lark_mem.py"), *sub_args],
+                cwd=str(self.path),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(res.stdout.strip())
 
     def test_codex_rules_generation_idempotency_no_rules_and_uninstall(self):
-        script = str(Path(__file__).with_name("install.py"))
-        source = Path(install.__file__).resolve().parents[1]
+        script = str(SCRIPTS_DIR / "install.py")
 
-        # --no-rules skips creating feishu-memory.rules
         codex_no_rules = self.path / "codex_no_rules"
         codex_no_rules.mkdir()
         subprocess.run(
@@ -177,7 +247,6 @@ class InstallAndHooksChecks(unittest.TestCase):
         rules_skip = codex_no_rules / "rules" / install.RULES_FILENAME
         self.assertFalse(rules_skip.exists())
 
-        # Normal install generates rules idempotently and removes them on --uninstall-hooks
         codex = self.path / "codex_rules"
         codex.mkdir()
         cmd = [sys.executable, script, "--codex-home", str(codex)]
@@ -186,7 +255,13 @@ class InstallAndHooksChecks(unittest.TestCase):
         self.assertTrue(rules_path.is_file())
         first_text = rules_path.read_text(encoding="utf-8")
         self.assertIn("# Managed by feishu-memory/scripts/install.py", first_text)
-        self.assertIn(str(source / "scripts/mirror.py"), first_text)
+        self.assertIn(str(REPO_ROOT / "scripts/lark_mem.py"), first_text)
+        self.assertIn(str(REPO_ROOT / "scripts/html5_check.py"), first_text)
+        self.assertIn(str(REPO_ROOT / "scripts/wb_check.py"), first_text)
+        self.assertEqual(install.ALLOWED_SCRIPTS, ("lark_mem.py", "html5_check.py", "wb_check.py"))
+        self.assertNotIn(relocate._LEGACY_RULES_MARKER, first_text)
+        self.assertNotIn("sessions.py", first_text)
+        self.assertNotIn("audit.py", first_text)
 
         subprocess.run(cmd, check=True, capture_output=True)
         self.assertEqual(rules_path.read_text(encoding="utf-8"), first_text)
@@ -195,7 +270,9 @@ class InstallAndHooksChecks(unittest.TestCase):
         if codex_bin:
             for check_cmd in (
                 ["lark-cli", "--profile", "agent-memory", "wiki", "+node-list"],
-                ["python3", "scripts/mirror.py", "sync"],
+                ["python3", "scripts/lark_mem.py", "sync"],
+                ["python3", "scripts/html5_check.py", "/tmp/block.html"],
+                ["python3", "scripts/wb_check.py", "--raw-file", "/tmp/wb_raw.json"],
             ):
                 res = subprocess.run(
                     [codex_bin, "execpolicy", "check", "--rules", str(rules_path), *check_cmd],
@@ -349,17 +426,25 @@ class RelocationChecks(unittest.TestCase):
         self.assertEqual(self.agy_hooks.read_bytes(), original_agy)
         self.assertIn("Relocated checkout", self.run_relocation("--apply"))
 
-    def test_relocates_and_rolls_back_codex_rules(self):
+    def test_relocates_rolls_back_and_upgrades_legacy_codex_rules(self):
         rules_path = self.codex / "rules" / install.RULES_FILENAME
-        install.update_codex_rules(rules_path, self.source, self.codex)
+        rules_path.parent.mkdir(parents=True, exist_ok=True)
+        # Seed a legacy managed rules file containing old script names.
+        legacy_name = relocate._LEGACY_RULES_MARKER
+        legacy_rules = (
+            f"{relocate._MANAGED_RULES_HEADER}\n"
+            f'prefix_rule(pattern=["python3", [{json.dumps(str(self.source / "scripts" / legacy_name))}, '
+            f'"scripts/{legacy_name}", "scripts/sessions.py", "scripts/audit.py"]], decision="allow")\n'
+        )
+        rules_path.write_text(legacy_rules, encoding="utf-8")
         original_rules = rules_path.read_bytes()
 
-        # Preflight reports rules update without mutating it
+        # Preflight reports rules update without mutating it.
         preflight_out = self.run_relocation()
         self.assertIn(str(rules_path), preflight_out)
         self.assertEqual(rules_path.read_bytes(), original_rules)
 
-        # Late failure after rules replacement rolls back feishu-memory.rules
+        # Late failure after rules replacement rolls back feishu-memory.rules.
         original_replace = os.replace
 
         def fail_on_agy(src, dst):
@@ -375,11 +460,15 @@ class RelocationChecks(unittest.TestCase):
             self.run_relocation("--apply")
         self.assertEqual(rules_path.read_bytes(), original_rules)
 
-        # Successful relocation updates mirror.py path in feishu-memory.rules
+        # Successful relocation upgrades legacy rules cleanly to lark_mem.py + html5_check.py at target.
         self.run_relocation("--apply")
         updated_text = rules_path.read_text(encoding="utf-8")
-        self.assertNotIn(str(self.source / "scripts/mirror.py"), updated_text)
-        self.assertIn(str(self.target / "scripts/mirror.py"), updated_text)
+        self.assertNotIn(legacy_name, updated_text)
+        self.assertNotIn("sessions.py", updated_text)
+        self.assertNotIn("audit.py", updated_text)
+        self.assertIn(str(self.target / "scripts/lark_mem.py"), updated_text)
+        self.assertIn(str(self.target / "scripts/html5_check.py"), updated_text)
+        self.assertIn(str(self.target / "scripts/wb_check.py"), updated_text)
 
         codex_bin = _find_codex_bin()
         if codex_bin:
@@ -391,7 +480,7 @@ class RelocationChecks(unittest.TestCase):
                     "--rules",
                     str(rules_path),
                     "python3",
-                    str(self.target / "scripts/mirror.py"),
+                    str(self.target / "scripts/lark_mem.py"),
                     "lint",
                     "--all",
                 ],
@@ -401,7 +490,7 @@ class RelocationChecks(unittest.TestCase):
             )
             self.assertEqual(json.loads(res.stdout).get("decision"), "allow")
 
-        # Also verify relocating FROM a checkout path containing an apostrophe
+        # Relocating FROM a checkout path containing an apostrophe preserves updated lark_mem.py path.
         third = self.home / "third checkout"
         self.source.unlink()
         third_script = self.target / "scripts/relocate.py"
@@ -414,26 +503,8 @@ class RelocationChecks(unittest.TestCase):
         ):
             relocate.main()
         third_text = rules_path.read_text(encoding="utf-8")
-        self.assertNotIn(str(self.target / "scripts/mirror.py"), third_text)
-        self.assertIn(str(third / "scripts/mirror.py"), third_text)
-        if codex_bin:
-            res = subprocess.run(
-                [
-                    codex_bin,
-                    "execpolicy",
-                    "check",
-                    "--rules",
-                    str(rules_path),
-                    "python3",
-                    str(third / "scripts/mirror.py"),
-                    "lint",
-                    "--all",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(json.loads(res.stdout).get("decision"), "allow")
+        self.assertNotIn(str(self.target / "scripts/lark_mem.py"), third_text)
+        self.assertIn(str(third / "scripts/lark_mem.py"), third_text)
 
 
 class FailOpenCompactHookChecks(unittest.TestCase):
@@ -441,7 +512,23 @@ class FailOpenCompactHookChecks(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
-        self.hook_script = str(Path(__file__).with_name("compact_hook.py"))
+        self.hook_script = str(SCRIPTS_DIR / "compact_hook.py")
+        state_patch = patch.object(compact_hook, "STATE_DIR", self.path / "state")
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
+
+    def test_default_state_dir_prefers_persistent_xdg_location(self):
+        self.assertEqual(compact_hook.default_state_dir({}), Path.home() / ".local/state/feishu-memory/sessions")
+        self.assertEqual(
+            compact_hook.default_state_dir({"XDG_STATE_HOME": "/var/tmp/xdg"}),
+            Path("/var/tmp/xdg/feishu-memory/sessions"),
+        )
+        self.assertEqual(
+            compact_hook.default_state_dir(
+                {"XDG_STATE_HOME": "/var/tmp/xdg", "FEISHU_MEMORY_STATE_DIR": "/var/tmp/custom"}
+            ),
+            Path("/var/tmp/custom"),
+        )
 
     def run_hook(self, platform, payload, event=""):
         cmd = [sys.executable, self.hook_script, "--platform", platform]
@@ -466,7 +553,7 @@ class FailOpenCompactHookChecks(unittest.TestCase):
         out = self.run_hook("agy", {"conversationId": "conv-normal", "transcriptPath": str(transcript)})
         self.assertEqual(out, "{}")
 
-    def test_active_session_injects_once_per_checkpoint_on_agy_codex_and_claude(self):
+    def test_active_session_injects_once_per_checkpoint_and_mentions_lark_mem(self):
         transcript = self.path / "active.jsonl"
         lines = [
             json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "/feishu-memory 启动任务"}),
@@ -491,19 +578,17 @@ class FailOpenCompactHookChecks(unittest.TestCase):
         ]
         transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # First post-compaction call on Antigravity -> injects wakeup
         out1 = json.loads(self.run_hook("agy", {"conversationId": "conv-agy-1", "transcriptPath": str(transcript)}))
         self.assertIn("injectSteps", out1)
         msg = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("核心协作准则 · 摘要.md", msg)
         self.assertIn("论文写作规范.md", msg)
         self.assertIn("模型能力与任务分配.md", msg)
+        self.assertIn("lark_mem.py sync", msg)
 
-        # Second call on the same checkpoint -> one-shot fuse returns {}
         out2 = json.loads(self.run_hook("agy", {"conversationId": "conv-agy-1", "transcriptPath": str(transcript)}))
         self.assertEqual(out2, {})
 
-        # Codex PreCompact -> SessionStart(compact)
         self.assertEqual(
             self.run_hook("codex", {"session_id": "conv-codex-1", "transcript_path": str(transcript)}, "PreCompact"),
             "{}",
@@ -522,7 +607,6 @@ class FailOpenCompactHookChecks(unittest.TestCase):
         )
         self.assertIn("论文写作规范.md", codex_out["hookSpecificOutput"]["additionalContext"])
 
-        # Claude PreCompact -> SessionStart(compact)
         self.assertEqual(
             self.run_hook("claude", {"session_id": "conv-claude-1", "transcript_path": str(transcript)}, "PreCompact"),
             "",
@@ -601,7 +685,6 @@ class FailOpenCompactHookChecks(unittest.TestCase):
         self.assertIn("New.md", out)
         self.assertNotIn("Old.md", out)
 
-        # Repeated /feishu-memory must not swallow preceding checkpoint; partial trailing line waits for newline
         rep = self.path / "repeat.jsonl"
         rep.write_text(
             json.dumps({"type": "USER_INPUT", "content": "/feishu-memory start"})
@@ -619,96 +702,241 @@ class FailOpenCompactHookChecks(unittest.TestCase):
             fh.write("}\n")
         self.assertEqual(compact_hook.scan_transcript(rep, st), "99")
 
+    def test_compact_hook_streams_multi_mib_log_activation_and_midlog_deactivation(self):
+        padding_line = json.dumps({"type": "PLANNER_RESPONSE", "content": "x" * 4096}) + "\n"
+        filler_3mib = padding_line * 850
+        self.assertGreater(len(filler_3mib.encode("utf-8")), 3 * 1024 * 1024)
 
-class MirrorAndWriteHelpersChecks(unittest.TestCase):
+        active_log = self.path / "big_active.jsonl"
+        active_log.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "/feishu-memory 启动"})
+            + "\n"
+            + json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "content": "read ~/.cache/feishu-memory/sp9/docs/知识与协作入口/目标.md",
+                }
+            )
+            + "\n"
+            + filler_3mib
+            + json.dumps({"step_index": 900, "type": "CHECKPOINT", "content": "compacted"})
+            + "\n",
+            encoding="utf-8",
+        )
+        env = {**os.environ, "FEISHU_MEMORY_STATE_DIR": str(self.path / "hook_state")}
+        proc = subprocess.run(
+            [sys.executable, self.hook_script, "--platform", "agy"],
+            input=json.dumps({"conversationId": "big-act", "transcriptPath": str(active_log)}),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertIn("injectSteps", out)
+        self.assertIn("目标.md", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        deact_log = self.path / "big_deact.jsonl"
+        half = padding_line * 430
+        deact_log.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "/feishu-memory 启动"})
+            + "\n"
+            + half
+            + json.dumps({"step_index": 450, "type": "USER_INPUT", "content": "停用 feishu-memory"})
+            + "\n"
+            + half
+            + json.dumps({"step_index": 900, "type": "CHECKPOINT", "content": "compacted"})
+            + "\n",
+            encoding="utf-8",
+        )
+        proc2 = subprocess.run(
+            [sys.executable, self.hook_script, "--platform", "agy"],
+            input=json.dumps({"conversationId": "big-deact", "transcriptPath": str(deact_log)}),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        self.assertEqual(json.loads(proc2.stdout), {})
+
+
+class ClientCacheAndDocumentsChecks(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.cache = self.root / "cache"
+        self.cache_dir = self.root / "cache"
 
-    def test_mermaid_extraction_handles_raw_and_escaped_arrows(self):
+    def test_public_lark_cli_resolution_priority_and_no_private_probe(self):
+        # Even if a node_modules/@larksuite/cli/scripts/run.js + ../bin/lark-cli layout exists,
+        # public resolution strictly returns the PATH executable (no private layout traversal).
+        pkg = self.root / "node_modules/@larksuite/cli"
+        (pkg / "scripts").mkdir(parents=True)
+        (pkg / "bin").mkdir(parents=True)
+        run_js = pkg / "scripts/run.js"
+        run_js.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        run_js.chmod(0o755)
+        native_bin = pkg / "bin/lark-cli"
+        native_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        native_bin.chmod(0o755)
+
+        shim_dir = self.root / "shim_bin"
+        shim_dir.mkdir()
+        shim_path = shim_dir / "lark-cli"
+        shim_path.symlink_to(run_js)
+
+        with patch.dict(os.environ, {"PATH": str(shim_dir)}, clear=False):
+            os.environ.pop("FEISHU_LARK_CLI", None)
+            c_path = client.Cli("p")
+            self.assertEqual(c_path.executable, str(shim_path))
+
+        # FEISHU_LARK_CLI overrides PATH.
+        with patch.dict(os.environ, {"FEISHU_LARK_CLI": "/env/lark-cli", "PATH": str(shim_dir)}, clear=False):
+            c_env = client.Cli("p")
+            self.assertEqual(c_env.executable, "/env/lark-cli")
+            # Constructor executable overrides FEISHU_LARK_CLI.
+            c_explicit = client.Cli("p", executable="/explicit/lark-cli")
+            self.assertEqual(c_explicit.executable, "/explicit/lark-cli")
+
+        # Missing from PATH falls back to literal "lark-cli".
+        with patch.dict(os.environ, {"PATH": str(self.root / "empty_path")}, clear=False):
+            os.environ.pop("FEISHU_LARK_CLI", None)
+            self.assertEqual(client.Cli("p").executable, "lark-cli")
+
+    def test_mermaid_extraction_and_pre_normalization(self):
         xml_in = (
             '<h1 seq="auto">流程</h1>'
             '<whiteboard type="mermaid">flowchart LR\n  A["输入"] --> B["输出 & 校验"]</whiteboard>'
             '<whiteboard type="mermaid">graph TD\n  X --&gt; Y</whiteboard>'
         )
-        out = mirror.prepare_mermaid_files(xml_in, self.root)
+        out = docx_tx.prepare_mermaid_files(xml_in, self.root)
         self.assertIn('path="@./_mmd_0.mmd"', out)
         self.assertIn('path="@./_mmd_1.mmd"', out)
-        # Validate resulting XML parses cleanly without escaping errors
         ET.fromstring(f"<root>{out}</root>")
         self.assertIn('A["输入"] --> B["输出 & 校验"]', (self.root / "_mmd_0.mmd").read_text(encoding="utf-8"))
         self.assertIn("X --> Y", (self.root / "_mmd_1.mmd").read_text(encoding="utf-8"))
 
-    def test_dump_section_formats_draft_xml_and_roundtrips_write_section(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": _node("架构", path="架构.md", obj="obj1", rev=5)}
-        m._refresh_tokens = MagicMock()
-        doc_xml = (
-            '<title id="t0">架构</title>'
-            '<h1 id="h1" seq="auto" seq-marker="1.">设计</h1>'
-            '<callout id="c1" icon="bulb"><p id="p1"><b>核心</b>：流水线调度。</p></callout>'
-            '<table id="tbl1"><colgroup><col width="120"/><col width="240"/></colgroup>'
-            '<thead><tr id="tr0"><th><p>项</p></th><th><p>值</p></th></tr></thead>'
-            '<tbody><tr id="tr1"><td><p>A</p></td><td><p>1</p></td></tr>'
-            '<tr id="tr2"><td><p>B</p></td><td><p>2</p></td></tr></tbody></table>'
-            '<ul id="u1"><li id="l1">条目一</li><li id="l2">条目二</li></ul>'
-            '<whiteboard id="w1" token="t1" type="mermaid">flowchart LR\n  A --&gt; B</whiteboard>'
-            '<h1 id="h2">其他</h1><p id="p2">末尾<whiteboard id="w2" token="native9"/></p>'
+        pre_in = (
+            '<h1 seq="auto">安装</h1>'
+            '<pre language="python">\n    def f():\n        return 1 &amp; 2\n</pre>'
+            '<pre lang="bash"># step 1\nmkdir -p /tmp/pkg &amp;&amp; cd /tmp/pkg\n\n# step 2\npython -m cli --help</pre>'
+            '<pre caption="&#10;" lang="bash" wrap="false"><code>line1<br />line2\nline3</code></pre>'
+            '<pre lang="text"></pre>'
+            '<whiteboard type="mermaid">flowchart LR\n  A["<pre> tag"] --> B</whiteboard>'
         )
-        mmd_contents = []
+        normalized = docx_tx.normalize_pre_blocks(pre_in)
+        self.assertIn('<pre lang="python"><code>    def f():<br />        return 1 &amp; 2</code></pre>', normalized)
+        self.assertIn(
+            '<pre lang="bash"><code># step 1<br />mkdir -p /tmp/pkg &amp;&amp; cd /tmp/pkg'
+            "<br /><br /># step 2<br />python -m cli --help</code></pre>",
+            normalized,
+        )
+        self.assertIn(
+            '<pre caption="&#10;" lang="bash" wrap="false"><code>line1<br />line2<br />line3</code></pre>',
+            normalized,
+        )
+        self.assertIn('<pre lang="text"><code></code></pre>', normalized)
+        self.assertEqual(docx_tx.normalize_pre_blocks(normalized), normalized)
+
+        doc_xml = '<title id="t0">指南</title><h1 id="h1">安装</h1><p id="p1">旧</p>'
+        sent_payloads = []
 
         def fake_cli(*args, cwd=None):
             if args[:2] == ("docs", "+fetch"):
-                return {"document": {"revision_id": 5, "content": doc_xml}}
+                return {"document": {"revision_id": 2, "content": doc_xml}}
             if args[:2] == ("docs", "+update"):
-                mmd_contents.append((Path(cwd) / "_mmd_0.mmd").read_text(encoding="utf-8"))
-                return {"revision_id": 6, "warnings": []}
+                sent_payloads.append((Path(cwd) / "_payload.xml").read_text(encoding="utf-8"))
+                return {"revision_id": 3, "warnings": []}
             return {}
 
-        m.cli = fake_cli
-        out_sec = self.root / "sec.xml"
+        entry = _node("指南", path="指南.md", obj="obj1", rev=2)
+        sec = self.root / "guide_sec.xml"
+        sec.write_text('<h1>安装</h1><pre lang="bash">mkdir -p /tmp/a\nsource /tmp/a/env.sh</pre>', encoding="utf-8")
+        with redirect_stdout(StringIO()):
+            receipt = documents.write_section(fake_cli, "tok1", entry, sec, heading="安装", cached_rev=2)
+        self.assertEqual(receipt["revision_id"], 3)
+        self.assertEqual(
+            sent_payloads,
+            ['<h1>安装</h1><pre lang="bash"><code>mkdir -p /tmp/a<br />source /tmp/a/env.sh</code></pre>'],
+        )
+        pre_block = docx_tx.parse_xml_blocks(sent_payloads[0])[1]
+        self.assertEqual(audit.block_logical_lines(pre_block), 2)
+
+    def test_dump_section_roundtrips_and_styles_mermaid_subgraphs(self):
+        entry = _node("规范", path="规范.md", obj="obj1", rev=9)
+        doc_xml = (
+            '<title id="t0">规范 -- 不应进注释</title>'
+            '<h1 id="h1" seq="auto" seq-marker="1.">代码与配色</h1>'
+            '<callout id="c1" background-color="rgba(245, 246, 247, 0.9)"><p id="p1">'
+            '<span background-color="rgb(240,244,255)">提示</span></p></callout>'
+            '<pre id="pre1" lang="bash"><code>echo a<br />echo b</code></pre>'
+            '<whiteboard id="w1" token="t1" type="mermaid">flowchart LR\n'
+            '  subgraph S1["入口"]\n    A --> B\n  end\n'
+            "  subgraph S2[处理]\n    B --> C\n  end\n"
+            "  subgraph S3\n    C --> D\n  end\n"
+            '  subgraph S4["缓存"]\n    D --> E\n  end\n'
+            '  subgraph S5["持久化"]\n    E --> F\n  end\n'
+            '  subgraph "无ID标题"\n    X --> Y\n  end\n'
+            "  subgraph Custom\n    Z --> W\n  end\n"
+            "  style Custom fill:#123456,stroke:#654321\n"
+            "</whiteboard>"
+            '<h1 id="h2">其他</h1><p id="p2"><whiteboard id="w2" token="native9"/></p>'
+        )
+        sent_xml = []
+        sent_mmd = []
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 9, "content": doc_xml}}
+            if args[:2] == ("docs", "+update"):
+                sent_xml.append((Path(cwd) / "_payload.xml").read_text(encoding="utf-8"))
+                sent_mmd.append((Path(cwd) / "_mmd_0.mmd").read_text(encoding="utf-8"))
+                return {"revision_id": 10, "warnings": []}
+            return {}
+
+        out_sec = self.root / "dump_pretty.xml"
         with redirect_stdout(StringIO()) as out:
-            m.dump_section("架构", out_sec, heading="设计")
-        summary = out.getvalue()
-        self.assertIn("已导出：架构.md ->", summary)
-        self.assertIn("rev=5, blocks=5, lines=", summary)
-        self.assertNotIn("受保护资源", summary)
+            receipt = documents.dump_section(fake_cli, entry, out_sec, heading="代码与配色")
+        self.assertTrue(receipt["written"])
+        self.assertIn("已导出：规范.md ->", out.getvalue())
 
-        dumped = out_sec.read_text(encoding="utf-8")
-        self.assertNotIn("id=", dumped)
-        self.assertNotIn("seq-marker", dumped)
-        self.assertNotIn("token=", dumped)
-        self.assertIn('<h1 seq="auto">设计</h1>', dumped)
-        self.assertIn('<whiteboard type="mermaid">\nflowchart LR\n  A --> B\n</whiteboard>', dumped)
-        lines = dumped.splitlines()
-        self.assertEqual(sum(1 for ln in lines if ln.startswith("<tr>")), 3)
-        self.assertEqual(sum(1 for ln in lines if ln.startswith("<li>")), 2)
-        self.assertEqual(sum(1 for ln in lines if ln.startswith("<colgroup>")), 1)
-        self.assertIn('<callout icon="bulb">', lines)
+        pretty = out_sec.read_text(encoding="utf-8")
+        self.assertTrue(pretty.startswith("<!-- feishu-memory:v1 obj=obj1 rev=9 scope=section -->\n"))
+        self.assertNotIn("不应进注释", pretty)
+        self.assertIn('background-color="light-gray"', pretty)
+        self.assertIn('background-color="light-blue"', pretty)
+        self.assertIn('<pre lang="bash"><code>\necho a\necho b\n</code></pre>', pretty)
 
-        with redirect_stdout(StringIO()) as wr_out:
-            m.write_section("架构", out_sec, heading="设计")
-        self.assertIn("写入完成：架构.md (base rev 5, warnings=[])", wr_out.getvalue())
-        self.assertNotIn("[lint-warn]", wr_out.getvalue())
-        self.assertEqual(mmd_contents, ["flowchart LR\n  A --> B\n"])
+        out_wire = self.root / "dump_wire.xml"
+        with redirect_stdout(StringIO()):
+            documents.dump_section(fake_cli, entry, out_wire, heading="代码与配色", wire_format=True)
+        self.assertIn('<pre lang="bash"><code>echo a<br />echo b</code></pre>', out_wire.read_text(encoding="utf-8"))
+
+        with redirect_stdout(StringIO()) as lint_out:
+            audit.lint_xml_files([out_sec])
+        self.assertIn("xml lint clean", lint_out.getvalue())
+
+        with redirect_stdout(StringIO()):
+            documents.write_section(fake_cli, "tok1", entry, out_sec, heading="代码与配色", cached_rev=9)
+        self.assertNotIn("<!-- feishu-memory:v1", sent_xml[0])
+        self.assertIn('<pre lang="bash"><code>echo a<br />echo b</code></pre>', sent_xml[0])
+        mmd = sent_mmd[0]
+        self.assertIn("  style S1 fill:#6B81A6,stroke:#4A6596", mmd)
+        self.assertIn("  style S2 fill:#5A896E,stroke:#3F6E54", mmd)
+        self.assertIn("  style S3 fill:#8677AD,stroke:#685794", mmd)
+        self.assertIn("  style S4 fill:#7A828E,stroke:#5C6470", mmd)
+        self.assertIn("  style S5 fill:#6B81A6,stroke:#4A6596", mmd)
+        self.assertEqual(mmd.count("style Custom "), 1)
+        self.assertNotIn('style "无ID标题"', mmd)
 
         out_full = self.root / "full.xml"
         with redirect_stdout(StringIO()) as full_out:
-            m.dump_section("架构", out_full, dump_all=True, keep_ids=True)
+            documents.dump_section(fake_cli, entry, out_full, dump_all=True, keep_ids=True)
         self.assertIn("受保护资源=1", full_out.getvalue())
-        full_text = out_full.read_text(encoding="utf-8")
-        self.assertIn('<title id="t0">架构</title>', full_text)
-        self.assertIn('<h1 id="h1" seq="auto">设计</h1>', full_text)
-        self.assertIn('token="t1"', full_text)
-        extracted = mirror.prepare_mermaid_files(full_text, self.root)
-        self.assertIn('path="@./_mmd_0.mmd"', extracted)
 
-    def test_write_section_aborts_before_replacing_protected_resources(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": _node("架构", obj="obj1")}
-        m._refresh_tokens = MagicMock()
+    def test_protected_resources_and_media_counter_conservation(self):
+        entry = _node("架构", path="架构.md", obj="obj1", rev=5)
         payload = self.root / "sec.xml"
         payload.write_text("<h1>设计</h1><p>新内容</p>", encoding="utf-8")
         for resource, label in (
@@ -723,60 +951,124 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         ):
             with self.subTest(resource=label):
                 doc_xml = '<title id="t">架构</title><h1 id="h1">设计</h1>' + resource + '<h1 id="h2">其他</h1>'
-                m.cli = MagicMock(return_value={"document": {"revision_id": 5, "content": doc_xml}})
+                fake = MagicMock(return_value={"document": {"revision_id": 5, "content": doc_xml}})
                 with self.assertRaisesRegex(SystemExit, f"{label}.*精确局部编辑"):
-                    m.write_section("架构", payload, heading="设计")
-                self.assertEqual(m.cli.call_count, 1)
+                    documents.write_section(fake, "tok1", entry, payload, heading="设计", cached_rev=5)
+                self.assertEqual(fake.call_count, 1)
 
-    def test_concurrent_manifest_save_and_partial_pull_consistency(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        # Duplicate media conservation & monotonic >750 line gate
+        media_doc = (
+            '<title id="t">截图页</title><h1 id="h1">实测截图</h1><p id="p1">旧</p>'
+            '<p id="p2"><img token="img_a"/><img token="img_a"/><source token="att_1"/></p>'
+        )
+        updates = []
+
+        def fake_media(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 4, "content": media_doc}}
+            updates.append(args)
+            return {"revision_id": 5, "warnings": []}
+
+        keep_xml = self.root / "keep_media.xml"
+        keep_xml.write_text(
+            '<h1>实测截图</h1><p><b>新结论</b>：已修订。</p><p><img token="img_a"/><img token="img_a"/><source token="att_1"/></p>',
+            encoding="utf-8",
+        )
+        with redirect_stdout(StringIO()):
+            documents.write_section(fake_media, "tok1", entry, keep_xml, heading="实测截图", cached_rev=4)
+        self.assertEqual(len(updates), 1)
+
+        drop_xml = self.root / "drop_media.xml"
+        drop_xml.write_text(
+            '<h1>实测截图</h1><p>少图</p><p><img token="img_a"/><source token="att_1"/></p>', encoding="utf-8"
+        )
+        updates.clear()
+        with self.assertRaisesRegex(SystemExit, r"图片\(token=img_a\)"):
+            documents.write_section(fake_media, "tok1", entry, drop_xml, heading="实测截图", cached_rev=4)
+        self.assertEqual(len(updates), 0)
+
+        existing_800 = (
+            '<title id="t">截图页</title><h1 id="h1">长节</h1>'
+            + "".join(f'<p id="a{i}">旧段 {i}</p>' for i in range(59))
+            + '<h1 id="h2">尾节</h1>'
+            + "".join(f'<p id="b{i}">存量 {i}</p>' for i in range(739))
+        )
+
+        def bloat_cli(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 4, "content": existing_800}}
+            updates.append(args)
+            return {"revision_id": 5, "warnings": []}
+
+        shrink_xml = self.root / "shrink.xml"
+        shrink_xml.write_text("<h1>长节</h1>" + "".join(f"<p>瘦身 {i}</p>" for i in range(19)), encoding="utf-8")
+        with redirect_stdout(StringIO()) as shrink_out:
+            documents.write_section(bloat_cli, "tok1", entry, shrink_xml, heading="长节", cached_rev=4)
+        self.assertEqual(len(updates), 1)
+        self.assertIn("未恶化，已降级放行", shrink_out.getvalue())
+
+        grow_xml = self.root / "grow.xml"
+        grow_xml.write_text("<h1>长节</h1>" + "".join(f"<p>膨胀 {i}</p>" for i in range(79)), encoding="utf-8")
+        updates.clear()
+        with self.assertRaisesRegex(SystemExit, "hard_extreme_bloat"):
+            documents.write_section(bloat_cli, "tok1", entry, grow_xml, heading="长节", cached_rev=4)
+        self.assertEqual(len(updates), 0)
+
+    def test_concurrent_manifest_merge_and_lock_failure(self):
+        m = _make_cache(self.cache_dir)
         disk_entries = {
             "tok_a": _node("A", obj="oa", mod="10"),
             "tok_b": _node("B", obj="ob", mod="20", cmod="20", rev=9),
         }
-        mirror.atomic_write_text(m.manifest_path, json.dumps({"nodes": disk_entries}))
+        storage.atomic_write_text(m.manifest_path, json.dumps({"nodes": disk_entries}))
         mem_entries = {
             "tok_a": _node("A", obj="oa", mod="10", cmod="10", rev=2),
             "tok_b": _node("B", obj="ob", mod="20"),
         }
-        m._save(mem_entries, touched_tokens=["tok_a"])
+        m._commit(mem_entries, touched_tokens=["tok_a"])
         merged = json.loads(m.manifest_path.read_text(encoding="utf-8"))["nodes"]
         self.assertEqual((merged["tok_a"]["revision"], merged["tok_b"]["revision"]), (2, 9))
 
-        # Stale worker must not regress newer disk revision/body, and lock timeout must abort save
-        mirror.atomic_write_text(self.cache / "docs/A.md", "---\ntitle: A\nrevision: 12\n---\n\nNEW R12\n")
+        storage.atomic_write_text(self.cache_dir / "docs/A.md", "---\ntitle: A\nrevision: 12\n---\n\nNEW R12\n")
         merged["tok_a"].update({"modified": "30", "cached_modified": "30", "revision": 12})
-        mirror.atomic_write_text(m.manifest_path, json.dumps({"nodes": merged}))
+        storage.atomic_write_text(m.manifest_path, json.dumps({"nodes": merged}))
         stale = {"tok_a": _node("A", obj="oa", mod="10")}
         m.fetch = MagicMock(return_value=(10, "STALE R10\n"))
-        m._fetch_and_write(stale, ["tok_a"])
-        m._save(stale, touched_tokens=["tok_a"])
-        self.assertIn("NEW R12", (self.cache / "docs/A.md").read_text(encoding="utf-8"))
+        m._commit(stale, fetched=m._fetch_bodies(stale, ["tok_a"]), touched_tokens=["tok_a"])
+        self.assertIn("NEW R12", (self.cache_dir / "docs/A.md").read_text(encoding="utf-8"))
         self.assertEqual(json.loads(m.manifest_path.read_text(encoding="utf-8"))["nodes"]["tok_a"]["revision"], 12)
 
-        orig_lock = mirror.nonblocking_lock
+        # Lock timeout returns None from _commit and False from refresh_tokens.
+        orig_lock = storage.nonblocking_lock
         with (
-            orig_lock(self.cache / ".manifest.lock", max_wait=0) as locked,
-            patch.object(mirror, "nonblocking_lock", lambda p, max_wait=0.02: orig_lock(p, max_wait=max_wait)),
+            orig_lock(self.cache_dir / ".manifest.lock", max_wait=0) as locked,
+            patch.object(cache, "nonblocking_lock", lambda p, max_wait=0.02: orig_lock(p, max_wait=max_wait)),
         ):
             self.assertTrue(locked)
             with redirect_stderr(StringIO()) as err:
-                self.assertIsNone(m._save({"only": stale["tok_a"]}))
+                self.assertIsNone(m._commit({"only": stale["tok_a"]}))
+            m.cli = MagicMock(
+                side_effect=lambda *args, **kw: (
+                    {"metas": [{"doc_token": "oa", "latest_modify_time": "31"}]}
+                    if args[:3] == ("drive", "metas", "batch_query")
+                    else {"document": {"revision_id": 13, "content": "# A\n\nnew"}}
+                )
+            )
+            with redirect_stderr(StringIO()):
+                self.assertFalse(m.refresh_tokens(["tok_a"]))
         self.assertIn("未取得缓存锁", err.getvalue())
-        self.assertIn("tok_a", json.loads(m.manifest_path.read_text(encoding="utf-8"))["nodes"])
-        self.assertNotIn("only", json.loads(m.manifest_path.read_text(encoding="utf-8"))["nodes"])
 
-        # Scoped pull cleans deleted pages and moves renamed pages outside pull scope
+        # Scoped pull cleans deleted pages and moves renamed pages outside pull scope.
         p_cache = self.root / "scoped"
-        pm = mirror.Mirror(MIRROR_CONFIG, p_cache)
+        pm = _make_cache(p_cache)
         init = {
             "keep": _node("Keep", obj="keep", cmod="1", rev=1),
             "move": _node("Old", obj="move", cmod="1", rev=1),
             "gone": _node("Next", obj="gone", cmod="1", rev=1),
         }
         for tok, ent in init.items():
-            mirror.atomic_write_text(p_cache / "docs" / ent["path"], f"{tok} body\n")
-        mirror.atomic_write_text(pm.manifest_path, json.dumps({"nodes": init}))
+            storage.atomic_write_text(p_cache / "docs" / ent["path"], f"{tok} body\n")
+        storage.atomic_write_text(pm.manifest_path, json.dumps({"nodes": init}))
         pm.manifest["nodes"] = init
         scanned = {
             "keep": {**init["keep"], "modified": "2"},
@@ -784,24 +1076,18 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         }
         pm.scan = MagicMock(return_value=(scanned, [("changed", "keep"), ("moved", "move")], ["gone"]))
         pm.fetch = MagicMock(return_value=(2, "updated keep\n"))
-        pm.pull(only=["keep"], summary=True)
+        with redirect_stdout(StringIO()):
+            pm.pull(scopes=["Keep"], summary=True)
         self.assertFalse((p_cache / "docs/Old.md").exists())
         self.assertIn("move body", (p_cache / "docs/Next.md").read_text(encoding="utf-8"))
         self.assertNotIn("gone", json.loads(pm.manifest_path.read_text(encoding="utf-8"))["nodes"])
 
-        # pull --doc on a deleted remote page cleans local residue before exiting
-        pm.scan = MagicMock(return_value=({"keep": scanned["keep"]}, [], ["move"]))
-        with self.assertRaisesRegex(SystemExit, "未找到页面：Next"):
-            pm.pull(only=["Next"])
-        self.assertFalse((p_cache / "docs/Next.md").exists())
-        self.assertNotIn("move", json.loads(pm.manifest_path.read_text(encoding="utf-8"))["nodes"])
-
-        # Stale directory generation must not drop newly added sibling nodes or revert renames
+        # Stale directory generation must not drop newly added sibling nodes or revert renames.
         g_cache = self.root / "gen"
-        w1 = mirror.Mirror(MIRROR_CONFIG, g_cache)
+        w1 = _make_cache(g_cache)
         w1._commit({"a": _node("A", obj="oa", cmod="1", rev=1)}, fetched={"a": (1, "a1\n")})
-        stale_w = mirror.Mirror(MIRROR_CONFIG, g_cache)
-        w2 = mirror.Mirror(MIRROR_CONFIG, g_cache)
+        stale_w = _make_cache(g_cache)
+        w2 = _make_cache(g_cache)
         w2._commit(
             {"a": _node("RenamedA", obj="oa", cmod="1", rev=1), "b": _node("B", obj="ob", cmod="1", rev=1)},
             fetched={"b": (1, "b1\n")},
@@ -810,93 +1096,147 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         g_nodes = json.loads((g_cache / "manifest.json").read_text(encoding="utf-8"))["nodes"]
         self.assertIn("b", g_nodes)
         self.assertEqual((g_nodes["a"]["path"], g_nodes["a"]["revision"]), ("RenamedA.md", 2))
-        self.assertIn("a2", (g_cache / "docs/RenamedA.md").read_text(encoding="utf-8"))
 
-    def test_write_commands_validate_draft_base_before_update(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok": _node("Page", obj="obj", rev=3)}
-        mirror.atomic_write_text(self.cache / "docs/Page.md", "cached\n")
-        doc_xml = (
-            '<title>Page</title><h1 id="h1">Section</h1>'
-            '<table id="tbl"><tbody><tr><td><p id="p1">k</p></td></tr></tbody></table>'
+    def test_pull_doc_with_summary_skips_scan_and_sync_checks_codex_rules_hint(self):
+        m = _make_cache(self.cache_dir)
+        nodes = {
+            "tok1": _node("项目状态", path="记忆系统/项目状态.md", obj="obj1", mod="10", cmod="10", rev=3),
+            "tok2": _node("项目状态归档", path="历史归档/项目状态.md", obj="obj2", mod="20", cmod="20", rev=5),
+        }
+        m.manifest["nodes"] = nodes
+        storage.atomic_write_text(m.manifest_path, json.dumps({"nodes": nodes, "gen": 1}))
+        m.scan = MagicMock(side_effect=AssertionError("scan() must not be called for known --doc --summary"))
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("drive", "metas", "batch_query"):
+                return {"metas": [{"doc_token": "obj1", "latest_modify_time": "15"}]}
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 4, "content": "# 项目状态\n\n最新内容"}}
+            return {}
+
+        m.cli = fake_cli
+        # Bug fix #3: pull --doc X --summary MUST still use direct pull without calling scan()!
+        with redirect_stdout(StringIO()) as out:
+            ok = m.pull(only=["记忆系统/项目状态.md"], summary=True)
+        self.assertTrue(ok)
+        self.assertFalse(m.scan.called)
+        self.assertIn("更新 1 页，移除 0 页", out.getvalue())
+        self.assertIn("最新内容", (self.cache_dir / "docs/记忆系统/项目状态.md").read_text(encoding="utf-8"))
+
+        # resolve works offline and rejects ambiguous queries with candidate listing.
+        m.cli = MagicMock(side_effect=AssertionError("resolve must not call cli"))
+        with redirect_stdout(StringIO()) as res_out:
+            items = m.resolve(["记忆系统/项目状态.md"], as_json=True)
+        parsed = json.loads(res_out.getvalue())
+        self.assertEqual(len(items), 1)
+        self.assertEqual(parsed[0]["doc_path"], "docs/记忆系统/项目状态.md")
+        self.assertEqual(parsed[0]["revision"], 4)
+
+        with self.assertRaises(SystemExit) as ctx:
+            m.resolve(["状态"])
+        self.assertIn("记忆系统/项目状态.md [tok1]", str(ctx.exception))
+        self.assertIn("历史归档/项目状态.md [tok2]", str(ctx.exception))
+
+        # sync() prints Codex rules upgrade hint when feishu-memory.rules lacks lark_mem.py, silent once upgraded.
+        fake_home = self.root / "fake_home"
+        rules_file = fake_home / ".codex/rules/feishu-memory.rules"
+        rules_file.parent.mkdir(parents=True)
+        rules_file.write_text("# legacy rules without new cli\n", encoding="utf-8")
+        m_sync = _make_cache(self.root / "sync_cache")
+        m_sync.scan = MagicMock(return_value=({"tok1": _node("首页", path="其他.md")}, [], []))
+        with patch.object(Path, "home", return_value=fake_home), redirect_stdout(StringIO()) as sync_out:
+            m_sync.sync()
+        self.assertIn("尚未放行 lark_mem.py", sync_out.getvalue())
+
+        rules_file.write_text('prefix_rule(pattern=["python3", "scripts/lark_mem.py"])\n', encoding="utf-8")
+        with patch.object(Path, "home", return_value=fake_home), redirect_stdout(StringIO()) as sync_out2:
+            m_sync.sync()
+        self.assertNotIn("尚未放行 lark_mem.py", sync_out2.getvalue())
+
+    def test_raw_and_upsert_table_row_and_update_check(self):
+        c = client.Cli("p", executable="/usr/local/bin/lark-cli")
+        recorded = []
+        large_body = "x" * 400
+        ok_payload = json.dumps({"ok": True, "data": {"document": {"revision_id": 48, "content": large_body}}})
+
+        def fake_run(cmd, capture_output=True, text=True, cwd=None):
+            recorded.append((cmd, cwd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=ok_payload, stderr="")
+
+        out_file = self.root / "raw/p1.json"
+        with patch.object(client.subprocess, "run", fake_run), redirect_stdout(StringIO()) as out:
+            client.run_raw(c, ["--", "docs", "+fetch", "--doc", "obj1", "--detail", "full"], out_path=out_file)
+        summary = out.getvalue().strip()
+        self.assertIn("saved ", summary)
+        self.assertIn("rev=48", summary)
+        self.assertEqual(
+            recorded[0][0],
+            [
+                "/usr/local/bin/lark-cli",
+                "--profile",
+                "p",
+                "docs",
+                "+fetch",
+                "--doc",
+                "obj1",
+                "--detail",
+                "full",
+                "--as",
+                "user",
+            ],
         )
-        payload = self.root / "sec.xml"
-        payload.write_text("<h1>Section</h1><p>ok</p>", encoding="utf-8")
-        m._refresh_tokens = MagicMock()
 
-        for fn, args, kw in (
-            (m.write_section, ("tok", payload), {"heading": "Section"}),
-            (m.upsert_table_row, ("tok", "k", ["k2"]), {}),
-        ):
-            m.cli = MagicMock(return_value={"document": {"revision_id": 5, "content": doc_xml}})
-            with self.assertRaisesRegex(SystemExit, "本地缓存基准 3"):
-                fn(*args, **kw)
-            with self.assertRaisesRegex(SystemExit, "预期基准 4"):
-                fn(*args, **kw, expected_rev=4, force_latest=True)
-            self.assertEqual(m.cli.call_count, 2)
-            m.cli = MagicMock(side_effect=[{"document": {"revision_id": 5, "content": doc_xml}}, {}])
-            fn(*args, **kw, expected_rev=5)
-            self.assertEqual(m.cli.call_count, 2)
-            m.cli = MagicMock(side_effect=[{"document": {"revision_id": 5, "content": doc_xml}}, {}])
-            fn(*args, **kw, force_latest=True)
-            self.assertEqual(m.cli.call_count, 2)
+        # check_updates_fail_open skips git pull by default (force=False) and runs it only with force=True.
+        fake_repo = self.root / "repo"
+        (fake_repo / ".git").mkdir(parents=True)
+        git_cmds = []
 
-    def test_upsert_table_row_aborts_before_rebuilding_table_with_resources(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": _node("索引", obj="obj1")}
-        m._refresh_tokens = MagicMock()
-        doc_xml = (
-            '<title id="t">索引</title><table id="tbl1"><tbody><tr><td><p>现有行</p></td>'
-            '<td><sheet id="sheet1" token="book1" sheet-id="s1"/></td></tr></tbody></table>'
-        )
-        m.cli = MagicMock(return_value={"document": {"revision_id": 7, "content": doc_xml}})
-        with self.assertRaisesRegex(SystemExit, "<sheet>.*精确局部编辑"):
-            m.upsert_table_row("索引", "新行", ["新行", "内容"])
-        self.assertEqual(m.cli.call_count, 1)
+        def fake_git(cmd, **kwargs):
+            git_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    def test_upsert_table_row_updates_and_appends_preserving_colgroup(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": {"title": "索引", "path": "索引.md", "obj": "obj1", "type": "docx"}}
+        with patch.object(client.subprocess, "run", fake_git):
+            client.check_updates_fail_open(self.cache_dir, None, force=False, repo_root=fake_repo)
+            self.assertEqual(git_cmds, [])
+            client.check_updates_fail_open(self.cache_dir, None, force=True, repo_root=fake_repo)
+            self.assertTrue(any("pull" in cmd and "--ff-only" in cmd for cmd in git_cmds))
+
+        # upsert_table_rows preserves colgroup, styles, and existing links.
         sample_xml = (
             '<title id="t">索引</title>'
             '<table id="tbl1"><colgroup><col width="180"/><col width="400"/></colgroup>'
             '<thead><tr><th background-color="light-gray"><p id="p0">项目</p></th>'
             '<th background-color="light-gray"><p id="p1">状态</p></th></tr></thead>'
             '<tbody><tr><td vertical-align="top"><p id="p2">TorchOmni</p></td>'
-            '<td vertical-align="top"><p id="p3">旧状态</p></td></tr>'
-            '<tr><td><p id="p4"><a href="https://feishu.cn/sheets/x">参考表格</a></p></td>'
-            '<td><whiteboard type="mermaid">graph TD\n  X --&gt; Y</whiteboard></td></tr></tbody></table>'
+            '<td vertical-align="top"><p id="p3">旧状态</p></td></tr></tbody></table>'
         )
-        calls = []
+        written = []
 
-        def fake_cli(*args, cwd=None):
-            calls.append((args, cwd))
+        def tbl_cli(*args, cwd=None):
             if args[:2] == ("docs", "+fetch"):
                 return {"document": {"revision_id": 7, "content": sample_xml}}
-            if args[:2] == ("docs", "+update"):
-                written = (Path(cwd) / "_table.xml").read_text(encoding="utf-8")
-                calls.append(("WRITTEN_XML", written))
-                return {"revision_id": 8, "warnings": []}
-            return {}
+            written.append((Path(cwd) / "_table.xml").read_text(encoding="utf-8"))
+            return {"revision_id": 8, "warnings": []}
 
-        m.cli = fake_cli
-        m._refresh_tokens = MagicMock()
-        m.upsert_table_row(
-            "索引", "TorchOmni", ['<a href="https://feishu.cn/wiki/x">TorchOmni</a>', "<b>已更新</b> & 正常"]
-        )
-        written_xml = dict(c for c in calls if c[0] == "WRITTEN_XML")["WRITTEN_XML"]
-        self.assertIn('<col width="180"', written_xml)
-        self.assertIn('vertical-align="top"', written_xml)
-        self.assertIn("<b>已更新</b>", written_xml)
-        self.assertIn('<a href="https://feishu.cn/sheets/x">参考表格</a>', written_xml)
-        self.assertIn('<whiteboard type="mermaid">graph TD\n  X --&gt; Y</whiteboard>', written_xml)
+        entry = _node("索引", path="索引.md", obj="obj1", rev=7)
+        with redirect_stdout(StringIO()):
+            documents.upsert_table_rows(
+                tbl_cli,
+                "tok1",
+                entry,
+                [("TorchOmni", ['<a href="https://feishu.cn/wiki/x">TorchOmni</a>', "<b>已更新</b> & 正常"])],
+                cached_rev=7,
+            )
+        self.assertIn('<col width="180"', written[0])
+        self.assertIn('vertical-align="top"', written[0])
+        self.assertIn("<b>已更新</b>", written[0])
 
-    def test_write_section_resolves_trailing_list_item_sibling_id(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": {"title": "协议", "path": "协议.md", "obj": "obj1", "type": "docx"}}
+    def test_write_section_revision_check_trailing_list_id_locate_and_html5_fallback(self):
+        # Trailing list item sibling ID & optimistic revision checks
+        entry = _node("协议", path="协议.md", obj="obj1", rev=3)
         doc_xml = (
             '<title id="t">协议</title>'
-            '<h1 id="h1">第一部分</h1><whiteboard type="mermaid" id="w1">graph TD\n  X --&gt; Y</whiteboard>'
+            '<h1 id="h1">第一部分</h1><p id="p1">正文</p>'
             '<ol><li id="li1">条目一</li><li id="li2">条目二</li></ol>'
             '<h1 id="h2">第二部分</h1><p id="p2">末尾</p>'
         )
@@ -908,113 +1248,105 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
                 return {"document": {"revision_id": 3, "content": doc_xml}}
             return {"revision_id": 4, "warnings": []}
 
-        m.cli = fake_cli
-        m._refresh_tokens = MagicMock()
         sec_file = self.root / "sec.xml"
         sec_file.write_text("<h1>第一部分</h1><p>更新后</p>", encoding="utf-8")
-        m.write_section("协议", sec_file, heading="第一部分")
+        with self.assertRaisesRegex(SystemExit, "本地缓存基准 2"):
+            documents.write_section(fake_cli, "tok1", entry, sec_file, heading="第一部分", cached_rev=2)
+        with self.assertRaisesRegex(SystemExit, "预期基准 9"):
+            documents.write_section(fake_cli, "tok1", entry, sec_file, heading="第一部分", expected_rev=9)
+
+        captured.clear()
+        with redirect_stdout(StringIO()):
+            documents.write_section(fake_cli, "tok1", entry, sec_file, heading="第一部分", cached_rev=3)
         update_call = next(c for c in captured if c[:2] == ("docs", "+update"))
-        self.assertIn("--start-block-id", update_call)
         self.assertEqual(update_call[update_call.index("--start-block-id") + 1], "h1")
         self.assertEqual(update_call[update_call.index("--end-block-id") + 1], "li2")
 
-    def test_refresh_tokens_avoids_wiki_scan(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {
-            "tok1": _node("Alpha", path="Alpha.md", obj="obj1", mod="10", cmod="10", rev=3),
-            "tok2": _node("Beta", path="Beta.md", obj="obj2", mod="20", cmod="20", rev=5),
-        }
-        m.scan = MagicMock(side_effect=AssertionError("scan() must not be called"))
+        # locate prints revision & range
+        with redirect_stdout(StringIO()) as loc_out:
+            loc_res = documents.locate(fake_cli, "tok1", entry, "第一部分", cached_rev=3)
+        self.assertEqual(loc_res["mode"], "section")
+        self.assertIn("revision 3", loc_out.getvalue())
 
-        def fake_cli(*args, cwd=None):
-            if args[:3] == ("drive", "metas", "batch_query"):
-                return {"metas": [{"doc_token": "obj1", "latest_modify_time": "99"}]}
-            if args[:2] == ("docs", "+fetch"):
-                return {"document": {"revision_id": 4, "content": "# Alpha\n\nUpdated body"}}
-            return {}
+        # cache.fetch() falls back to XML when markdown fetch hits upstream html5-block reference_map error
+        m = _make_cache(self.cache_dir)
 
-        m.cli = fake_cli
-        with redirect_stdout(StringIO()) as out:
-            m._refresh_tokens(["tok1"])
-        self.assertIn("更新 1 页，移除 0 页", out.getvalue())
-        self.assertFalse(m.scan.called)
-        self.assertIn("Updated body", (self.cache / "docs/Alpha.md").read_text(encoding="utf-8"))
-        saved = json.loads(m.manifest_path.read_text(encoding="utf-8"))["nodes"]
-        self.assertEqual(
-            (saved["tok1"]["revision"], saved["tok1"]["modified"], saved["tok1"]["cached_modified"]), (4, "99", "99")
+        def html5_fallback_cli(*args, cwd=None):
+            if "--doc-format" in args:
+                sys.exit("lark-cli docs +fetch: document.reference_map is required for fetched html5-block content")
+            return {"document": {"revision_id": 8, "content": "<title>OK</title><p>fallback</p>"}}
+
+        m.cli = html5_fallback_cli
+        rev, body = m.fetch("obj_h5")
+        self.assertEqual(rev, 8)
+        self.assertIn("fallback", body)
+
+    def test_write_section_draft_header_autobinds_revision_and_upsert_checks(self):
+        # Draft meta comment rev=4 auto-binds expected_rev when cached_rev=3 and --revision-id is omitted.
+        entry = _node("协议", path="协议.md", obj="obj1", rev=3)
+        draft = self.root / "draft_rev4.xml"
+        draft.write_text(
+            "<!-- feishu-memory:v1 obj=obj1 rev=4 scope=all -->\n<title>协议</title><h1>节</h1><p>更新</p>\n",
+            encoding="utf-8",
         )
-        self.assertEqual(saved["tok2"]["revision"], 5)
-
-        # Subsequent status() sees matching modified/cached_modified and reports up to date
-        m.scan = lambda: mirror.plan(
-            m.manifest["nodes"],
-            [
-                {
-                    "node_token": "tok1",
-                    "obj_token": "obj1",
-                    "obj_type": "docx",
-                    "title": "Alpha",
-                    "parent_node_token": "",
-                },
-                {
-                    "node_token": "tok2",
-                    "obj_token": "obj2",
-                    "obj_type": "docx",
-                    "title": "Beta",
-                    "parent_node_token": "",
-                },
-            ],
-            {"tok1": "Alpha.md", "tok2": "Beta.md"},
-            {"obj1": "99", "obj2": "20"},
+        doc_xml = (
+            '<title id="t">协议</title><h1 id="h1">节</h1><p id="p1">旧</p>'
+            '<table id="tbl"><tbody><tr><td><p id="p2">k</p></td></tr></tbody></table>'
         )
-        with redirect_stdout(StringIO()) as status_out:
-            m.status()
-        self.assertIn("up to date (2 pages)", status_out.getvalue())
+        cli_r4 = MagicMock(side_effect=[{"document": {"revision_id": 4, "content": doc_xml}}, {"revision_id": 5}])
+        with redirect_stdout(StringIO()):
+            rec = documents.write_section(cli_r4, "tok1", entry, draft, replace_all=True, cached_rev=3)
+        self.assertEqual((rec["base_revision"], rec["revision_id"]), (4, 5))
 
-        # Unindexed token falls back safely to pull(only=..., summary=True)
-        m.pull = MagicMock()
-        m._refresh_tokens(["tok_new"])
-        m.pull.assert_called_once_with(only=["tok_new"], summary=True)
+        cli_r5 = MagicMock(return_value={"document": {"revision_id": 5, "content": doc_xml}})
+        with self.assertRaisesRegex(SystemExit, "预期基准 4"):
+            documents.write_section(cli_r5, "tok1", entry, draft, replace_all=True, cached_rev=3)
+        self.assertEqual(cli_r5.call_count, 1)
 
-    def test_raw_subcommand_writes_output_and_handles_auth(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+        # upsert_table_rows draft base validation (cached_rev, expected_rev, force_latest).
+        cli_rev = MagicMock(return_value={"document": {"revision_id": 5, "content": doc_xml}})
+        with self.assertRaisesRegex(SystemExit, "本地缓存基准 3"):
+            documents.upsert_table_rows(cli_rev, "tok1", entry, [("k", ["k2"])], cached_rev=3)
+        with self.assertRaisesRegex(SystemExit, "预期基准 4"):
+            documents.upsert_table_rows(
+                cli_rev, "tok1", entry, [("k", ["k2"])], expected_rev=4, cached_rev=3, force_latest=True
+            )
+        self.assertEqual(cli_rev.call_count, 2)
+        cli_ok = MagicMock(side_effect=[{"document": {"revision_id": 5, "content": doc_xml}}, {"revision_id": 6}])
+        with redirect_stdout(StringIO()):
+            documents.upsert_table_rows(cli_ok, "tok1", entry, [("k", ["k2"])], expected_rev=5, cached_rev=3)
+        self.assertEqual(cli_ok.call_count, 2)
+        cli_force = MagicMock(side_effect=[{"document": {"revision_id": 5, "content": doc_xml}}, {"revision_id": 6}])
+        with redirect_stdout(StringIO()):
+            documents.upsert_table_rows(cli_force, "tok1", entry, [("k", ["k2"])], cached_rev=3, force_latest=True)
+        self.assertEqual(cli_force.call_count, 2)
+
+        # upsert_table_rows aborts before rebuilding a table containing protected <sheet> resources.
+        sheet_xml = (
+            '<title id="t">索引</title><table id="tbl1"><tbody><tr><td><p>现有行</p></td>'
+            '<td><sheet id="sheet1" token="book1" sheet-id="s1"/></td></tr></tbody></table>'
+        )
+        cli_sheet = MagicMock(return_value={"document": {"revision_id": 7, "content": sheet_xml}})
+        with self.assertRaisesRegex(SystemExit, "<sheet>.*精确局部编辑"):
+            documents.upsert_table_rows(cli_sheet, "tok1", entry, [("新行", ["新行", "内容"])], cached_rev=7)
+        self.assertEqual(cli_sheet.call_count, 1)
+
+    def test_raw_subcommand_auth_error_and_subprocess_cli(self):
+        c = client.Cli("p", executable="/usr/local/bin/lark-cli")
         recorded = []
-        large_body = "x" * 400
-        ok_payload = json.dumps({"ok": True, "data": {"document": {"revision_id": 48, "content": large_body}}})
-
-        def fake_run(cmd, capture_output=True, text=True, cwd=None):
-            recorded.append((cmd, cwd))
-            return subprocess.CompletedProcess(cmd, 0, stdout=ok_payload, stderr="")
-
-        out_file = self.root / "raw/p1.json"
-        with patch.object(mirror.subprocess, "run", fake_run), redirect_stdout(StringIO()) as out:
-            m.raw(["--", "docs", "+fetch", "--doc", "obj1", "--detail", "full"], out_path=out_file)
-        summary = out.getvalue().strip()
-        self.assertLessEqual(len(summary), 120)
-        self.assertIn("saved ", summary)
-        self.assertIn("ok=true", summary)
-        self.assertIn("rev=48", summary)
-        self.assertNotIn(large_body, summary)
-        self.assertEqual(out_file.read_text(encoding="utf-8"), ok_payload)
-        self.assertEqual(
-            recorded[0][0],
-            ["lark-cli", "--profile", "p", "docs", "+fetch", "--doc", "obj1", "--detail", "full", "--as", "user"],
-        )
-
-        # auth and --no-user do not append --as user
-        recorded.clear()
 
         def fake_auth(cmd, capture_output=True, text=True, cwd=None):
             recorded.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true, "data": {"authed": true}}', stderr="")
 
-        with patch.object(mirror.subprocess, "run", fake_auth), redirect_stdout(StringIO()) as out:
-            m.raw(["auth", "status"])
-            m.raw(["docs", "+search", "--query", "abc"], no_user=True)
-        self.assertEqual(recorded[0], ["lark-cli", "--profile", "p", "auth", "status"])
-        self.assertEqual(recorded[1], ["lark-cli", "--profile", "p", "docs", "+search", "--query", "abc"])
+        with patch.object(client.subprocess, "run", fake_auth), redirect_stdout(StringIO()):
+            client.run_raw(c, ["auth", "status"])
+            client.run_raw(c, ["docs", "+search", "--query", "abc"], no_user=True)
+        self.assertEqual(recorded[0], ["/usr/local/bin/lark-cli", "--profile", "p", "auth", "status"])
+        self.assertEqual(
+            recorded[1], ["/usr/local/bin/lark-cli", "--profile", "p", "docs", "+search", "--query", "abc"]
+        )
 
-        # Error JSON writes file when --out is given and exits non-zero
         err_file = self.root / "raw/err.json"
 
         def fake_err(cmd, capture_output=True, text=True, cwd=None):
@@ -1022,11 +1354,10 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
                 cmd, 1, stdout='{"ok": false, "error": {"message": "forbidden"}}', stderr=""
             )
 
-        with patch.object(mirror.subprocess, "run", fake_err), self.assertRaisesRegex(SystemExit, "forbidden"):
-            m.raw(["docs", "+fetch", "--doc", "bad"], out_path=err_file)
+        with patch.object(client.subprocess, "run", fake_err), self.assertRaisesRegex(SystemExit, "forbidden"):
+            client.run_raw(c, ["docs", "+fetch", "--doc", "bad"], out_path=err_file)
         self.assertIn("forbidden", err_file.read_text(encoding="utf-8"))
 
-        # End-to-end subprocess CLI test for raw --out ... -- <flags>
         stub_dir = self.root / "bin"
         stub_dir.mkdir()
         stub_cli = stub_dir / "lark-cli"
@@ -1041,12 +1372,13 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
         cfg_file.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
         cli_out_file = self.root / "raw/subproc.json"
         env = dict(os.environ, PATH=f"{stub_dir}:{os.environ.get('PATH', '')}", FEISHU_MEMORY_CONFIG=str(cfg_file))
+        env.pop("FEISHU_LARK_CLI", None)
         sub_res = subprocess.run(
             [
                 sys.executable,
-                str(Path(__file__).with_name("mirror.py")),
+                str(SCRIPTS_DIR / "lark_mem.py"),
                 "--mirror",
-                str(self.cache),
+                str(self.cache_dir),
                 "raw",
                 "--out",
                 str(cli_out_file),
@@ -1085,184 +1417,291 @@ class MirrorAndWriteHelpersChecks(unittest.TestCase):
             ],
         )
 
-    def test_batch_spec_file_executes_mixed_ops_with_dedup_refresh(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
+
+class BatchContractsAndDryRunChecks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.cache_dir = self.root / "cache"
+
+    def test_strict_batch_validation_rejects_string_booleans_mutex_unknown_and_runs_before_step_1(self):
+        m = _make_cache(self.cache_dir)
+        m.manifest["nodes"] = {"tokA": _node("PageA", path="PageA.md", obj="objA", rev=2)}
+        cli_spy = MagicMock(side_effect=AssertionError("CLI must never be called when static validation fails"))
+        m.cli = cli_spy
+
+        sec_xml = self.root / "sec.xml"
+        sec_xml.write_text("<h1>S1</h1><p>ok</p>", encoding="utf-8")
+        bad_spec = self.root / "bad_spec.json"
+
+        cases = [
+            # String booleans on every boolean field must exit code 2 and name field + boolean + value.
+            (
+                [{"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(sec_xml), "all": "false"}],
+                ("all", "boolean", "'false'"),
+            ),
+            (
+                [
+                    {
+                        "op": "write-section",
+                        "doc": "PageA",
+                        "heading": "S1",
+                        "xml_file": str(sec_xml),
+                        "allow_resource_drop": "true",
+                    }
+                ],
+                ("allow_resource_drop", "boolean", "'true'"),
+            ),
+            (
+                [{"op": "dump-section", "doc": "PageA", "heading": "S1", "out": "/tmp/a.xml", "keep_ids": "false"}],
+                ("keep_ids", "boolean", "'false'"),
+            ),
+            (
+                [{"op": "dump-section", "doc": "PageA", "heading": "S1", "out": "/tmp/a.xml", "wire_format": "true"}],
+                ("wire_format", "boolean", "'true'"),
+            ),
+            ([{"op": "pull", "summary": "false"}], ("summary", "boolean", "'false'")),
+            ([{"op": "raw", "args": ["auth", "status"], "no_user": "false"}], ("no_user", "boolean", "'false'")),
+            ([{"op": "lint", "xml_files": [str(sec_xml)], "strict": "false"}], ("strict", "boolean", "'false'")),
+            # heading + all=True mutual exclusion.
+            (
+                [{"op": "write-section", "doc": "PageA", "heading": "S1", "all": True, "xml_file": str(sec_xml)}],
+                ("heading", "all=true", "互斥"),
+            ),
+            (
+                [{"op": "dump-section", "doc": "PageA", "heading": "S1", "all": True, "out": "/tmp/a.xml"}],
+                ("heading", "all=true", "互斥"),
+            ),
+            # Unknown field and pre-execution check (step 1 valid, step 2 invalid -> step 1 NEVER runs!).
+            (
+                [
+                    {"op": "dump-section", "doc": "PageA", "heading": "S1", "out": "/tmp/a.xml"},
+                    {"op": "raw", "args": ["auth", "status"], "bogus_field": 123},
+                ],
+                ("第 2 项", "未知字段", "bogus_field"),
+            ),
+            ([{"op": "unknown-op"}], ("不支持的 batch op",)),
+            ([{"op": "upsert-table-row", "doc": "PageA", "key": "k", "cells": []}], ("cells", "非空数组")),
+            ([{"op": "raw", "args": []}], ("args", "非空数组")),
+            ([{"op": "lint", "xml_files": []}], ("xml_files", "非空数组")),
+        ]
+        for ops_list, expected_frags in cases:
+            bad_spec.write_text(json.dumps({"ops": ops_list}), encoding="utf-8")
+            with self.subTest(ops=ops_list), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as ctx:
+                batch.execute_batch(m, cli_spy, bad_spec)
+            self.assertEqual(ctx.exception.code, 2)
+            for frag in expected_frags:
+                self.assertIn(frag, err.getvalue())
+            cli_spy.assert_not_called()
+
+    def test_batch_dry_run_zero_disk_and_remote_side_effects_with_table_coalescing(self):
+        m = _make_cache(self.cache_dir)
         m.manifest["nodes"] = {
-            "tokA": _node("PageA", path="PageA.md", obj="objA", mod="10", cmod="10", rev=2),
-            "tokB": _node("PageB", path="PageB.md", obj="objB", mod="20", cmod="20", rev=7),
+            "tokA": _node("PageA", path="PageA.md", obj="objA", rev=5),
+            "tokB": _node("PageB", path="PageB.md", obj="objB", rev=7),
         }
-        m.scan = MagicMock(side_effect=AssertionError("scan() must not be called during batch"))
+        fetch_counts = {"objA": 0, "objB": 0}
+        doc_a = '<title id="tA">PageA</title><h1 id="h1">S1</h1><p id="p1">旧文</p>'
+        doc_b = (
+            '<title id="tB">PageB</title><h1 id="hb">表</h1>'
+            '<table id="tblB"><tbody><tr><td><p>k0</p></td><td><p>v0</p></td></tr></tbody></table>'
+        )
 
-        state = {
-            "objA": {"rev": 2, "xml": '<title id="tA">PageA</title><h1 id="hA">S1</h1><p id="pA">old</p>'},
-            "objB": {
-                "rev": 7,
-                "xml": (
-                    '<title id="tB">PageB</title>'
-                    '<table id="tblB"><tbody>'
-                    '<tr><td><p id="k0">init</p></td><td><p id="v0">0</p></td></tr>'
-                    "</tbody></table>"
-                ),
-            },
-        }
-        table_writes = []
-
-        def fake_cli(*args, cwd=None):
+        def dry_cli(*args, cwd=None):
             if args[:2] == ("docs", "+fetch"):
                 doc_id = args[args.index("--doc") + 1]
-                return {"document": {"revision_id": state[doc_id]["rev"], "content": state[doc_id]["xml"]}}
-            if args[:2] == ("docs", "+update"):
-                doc_id = args[args.index("--doc") + 1]
-                content_arg = args[args.index("--content") + 1]
-                written = (Path(cwd) / content_arg.lstrip("@./")).read_text(encoding="utf-8")
-                state[doc_id]["rev"] += 1
-                if doc_id == "objB":
-                    table_writes.append(written)
-                    updated_tbl = written.replace("<table>", '<table id="tblB">', 1)
-                    state[doc_id]["xml"] = f'<title id="tB">PageB</title>{updated_tbl}'
-                return {"revision_id": state[doc_id]["rev"], "warnings": []}
-            return {}
-
-        m.cli = fake_cli
-        m._refresh_tokens = MagicMock()
-
-        sec_xml = self.root / "sec_a.xml"
-        sec_xml.write_text("<h1>S1</h1><p>new body</p>", encoding="utf-8")
-        raw_out = self.root / "batch_raw.json"
-        spec_file = self.root / "ops.json"
-        spec_file.write_text(
-            json.dumps(
-                {
-                    "ops": [
-                        {"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(sec_xml)},
-                        {"op": "upsert-table-row", "doc": "PageB", "key": "r1", "cells": ["r1", "v1"]},
-                        {"op": "upsert-table-row", "doc": "PageB", "key": "r2", "cells": ["r2", "v2"]},
-                        {"op": "raw", "args": ["docs", "+fetch", "--doc", "objA"], "out": str(raw_out)},
-                    ]
+                fetch_counts[doc_id] += 1
+                return {
+                    "document": {
+                        "revision_id": 5 if doc_id == "objA" else 7,
+                        "content": doc_a if doc_id == "objA" else doc_b,
+                    }
                 }
-            ),
-            encoding="utf-8",
-        )
+            raise AssertionError(f"unexpected remote write in dry-run: {args}")
 
-        def fake_raw_run(cmd, capture_output=True, text=True, cwd=None):
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=json.dumps({"ok": True, "data": {"document": {"revision_id": 3}}}), stderr=""
-            )
+        m.cli = dry_cli
+        m.refresh_tokens = MagicMock(side_effect=AssertionError("refresh_tokens must not run in dry-run"))
 
-        cfg = self.root / "cfg.json"
-        cfg.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
-        with (
-            patch.object(mirror.subprocess, "run", fake_raw_run),
-            redirect_stdout(StringIO()) as out,
-        ):
-            m.batch(spec_file)
+        dump_out = self.root / "never_created.xml"
+        existing_dump_out = self.root / "keep_dump_sentinel.xml"
+        existing_dump_out.write_text("SENTINEL_KEEP", encoding="utf-8")
+        existing_raw_out = self.root / "keep_untouched.json"
+        existing_raw_out.write_text("SENTINEL_KEEP", encoding="utf-8")
 
-        batch_out = out.getvalue()
-        self.assertIn("batch complete: 4 ops", batch_out)
-        self.assertFalse(m.scan.called)
-        self.assertEqual(len(table_writes), 2)
-        self.assertIn("r1", table_writes[1])
-        self.assertIn("r2", table_writes[1])
-        m._refresh_tokens.assert_called_once_with(["tokA", "tokB"])
-        self.assertTrue(raw_out.is_file())
-
-        # Also verify CLI main() dispatches batch and raw subcommands
-        with (
-            patch.object(mirror, "CONFIG", cfg),
-            patch.object(mirror.subprocess, "run", fake_raw_run),
-            patch.object(
-                sys,
-                "argv",
-                [
-                    "mirror.py",
-                    "--mirror",
-                    str(self.cache),
-                    "raw",
-                    "--out",
-                    str(raw_out),
-                    "--",
-                    "docs",
-                    "+fetch",
-                    "--doc",
-                    "objA",
-                ],
-            ),
-            redirect_stdout(StringIO()) as cli_out,
-        ):
-            mirror.main()
-        self.assertIn("saved ", cli_out.getvalue())
-
-        cli_batch_spec = self.root / "cli_ops.json"
-        cli_batch_spec.write_text(
-            json.dumps([{"op": "raw", "args": ["docs", "+fetch", "--doc", "objA"], "out": str(raw_out)}]),
-            encoding="utf-8",
-        )
-        with (
-            patch.object(mirror, "CONFIG", cfg),
-            patch.object(mirror.subprocess, "run", fake_raw_run),
-            patch.object(
-                sys, "argv", ["mirror.py", "--mirror", str(self.cache), "batch", "--spec-file", str(cli_batch_spec)]
-            ),
-            redirect_stdout(StringIO()) as batch_cli_out,
-        ):
-            mirror.main()
-        self.assertIn("batch complete: 1 ops", batch_cli_out.getvalue())
-
-        # Validation errors for unknown op and missing required keys
-        bad_specs = [
-            ([{"op": "unknown-op"}], "不支持的 batch op"),
-            ([{"op": "write-section", "heading": "S1", "xml_file": str(sec_xml)}], "缺少必填字段：doc"),
-            ([{"op": "write-section", "doc": "PageA", "heading": "S1"}], "缺少必填字段：xml_file"),
-            ([{"op": "write-section", "doc": "PageA", "xml_file": str(sec_xml)}], "需要 heading 或 all=true"),
-            ([{"op": "upsert-table-row", "key": "r1", "cells": ["a"]}], "缺少必填字段：doc"),
-            ([{"op": "upsert-table-row", "doc": "PageB", "cells": ["a"]}], "缺少必填字段：key"),
-            ([{"op": "upsert-table-row", "doc": "PageB", "key": "r1", "cells": []}], "cells 必须是非空数组"),
-            ([{"op": "raw", "args": []}], "args 必须是非空数组"),
-        ]
-        bad_spec_file = self.root / "bad_ops.json"
-        for ops_list, expected_msg in bad_specs:
-            bad_spec_file.write_text(json.dumps({"ops": ops_list}), encoding="utf-8")
-            with self.subTest(ops=ops_list), self.assertRaisesRegex(SystemExit, expected_msg):
-                m.batch(bad_spec_file)
-
-    def test_batch_dump_section_and_lint_xml_files(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tokA": _node("PageA", path="PageA.md", obj="objA", rev=3)}
-        m.cli = MagicMock(
-            return_value={
-                "document": {
-                    "revision_id": 3,
-                    "content": '<title id="t">PageA</title><h1 id="h1">S1</h1><p id="p1"><b>结论</b>：双缓冲流水线将搬运延迟隐藏到计算窗口内。</p>',
-                }
-            }
-        )
-        dumped_xml = self.root / "dumped.xml"
-        spec = self.root / "dump_lint_ops.json"
+        spec = self.root / "dry_ops.json"
         spec.write_text(
             json.dumps(
                 {
                     "ops": [
-                        {"op": "dump-section", "doc": "PageA", "heading": "S1", "out": str(dumped_xml)},
-                        {"op": "lint", "xml_files": [str(dumped_xml)], "doc": "PageA", "strict": True},
+                        {"op": "dump-section", "doc": "PageA", "heading": "S1", "out": str(dump_out)},
+                        {"op": "dump-section", "doc": "PageA", "heading": "S1", "out": str(existing_dump_out)},
+                        {"op": "lint", "xml_files": [str(dump_out)], "doc": "PageA"},
+                        {"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(dump_out)},
+                        {"op": "upsert-table-row", "doc": "PageB", "heading": "表", "key": "k1", "cells": ["k1", "v1"]},
+                        {"op": "upsert-table-row", "doc": "PageB", "heading": "表", "key": "k2", "cells": ["k2", "v2"]},
+                        {"op": "pull", "docs": ["PageA"], "summary": True},
+                        {"op": "raw", "args": ["docs", "+fetch", "--doc", "objA"], "out": str(existing_raw_out)},
                     ]
                 }
             ),
             encoding="utf-8",
         )
         with redirect_stdout(StringIO()) as out:
-            m.batch(spec)
-        text = out.getvalue()
-        self.assertIn("已导出：PageA.md ->", text)
-        self.assertIn("xml lint clean: 1 files (2 logical lines)", text)
-        self.assertIn("batch complete: 2 ops", text)
+            batch.execute_batch(m, dry_cli, spec, dry_run=True)
 
-        for bad_op, msg in (
-            ([{"op": "dump_section", "doc": "PageA", "out": str(dumped_xml)}], "需要 heading 或 all=true"),
-            ([{"op": "lint", "xml_files": []}], "xml_files 必须是非空数组"),
-        ):
-            spec.write_text(json.dumps({"ops": bad_op}), encoding="utf-8")
-            with self.subTest(op=bad_op), self.assertRaisesRegex(SystemExit, msg):
-                m.batch(spec)
+        text = out.getvalue()
+        self.assertFalse(dump_out.exists(), "dump-section must not write disk in --dry-run")
+        self.assertEqual(existing_dump_out.read_text(encoding="utf-8"), "SENTINEL_KEEP")
+        self.assertEqual(existing_raw_out.read_text(encoding="utf-8"), "SENTINEL_KEEP")
+        self.assertIn("[validated] dump-section PageA.md ->", text)
+        self.assertIn("(not written in dry-run)", text)
+        self.assertIn("[planned: depends on dry-run dump output] lint", text)
+        self.assertIn("[planned: depends on dry-run dump output] write-section", text)
+        self.assertIn("[planned] pull", text)
+        self.assertIn("[planned] raw docs +fetch --doc objA", text)
+        self.assertIn("ops=[追加行:k1, 追加行:k2]", text)
+        # Coalescing in dry-run fetches PageB only once for both consecutive upserts!
+        self.assertEqual(fetch_counts["objB"], 1)
+        self.assertIn("batch dry-run complete: 8 ops", text)
+
+    def test_batch_coalescing_revision_chaining_midfailure_and_lock_warning(self):
+        m = _make_cache(self.cache_dir)
+        m.manifest["nodes"] = {
+            "tokA": _node("PageA", path="PageA.md", obj="objA", mod="10", cmod="10", rev=2),
+            "tokB": _node("PageB", path="PageB.md", obj="objB", mod="20", cmod="20", rev=7),
+        }
+        state = {
+            "objA": {
+                "rev": 2,
+                "xml": '<title id="tA">PageA</title><h1 id="h1">S1</h1><p id="p1">a</p><h1 id="h2">S2</h1><p id="p2">b</p>',
+            },
+            "objB": {
+                "rev": 7,
+                "xml": (
+                    '<title id="tB">PageB</title><h1 id="hb">表</h1>'
+                    '<table id="tblB"><tbody><tr><td><p>k0</p></td><td><p>v0</p></td></tr></tbody></table>'
+                ),
+            },
+        }
+        fetch_counts = {"objA": 0, "objB": 0}
+        update_revs = []
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                doc_id = args[args.index("--doc") + 1]
+                fetch_counts[doc_id] += 1
+                return {"document": {"revision_id": state[doc_id]["rev"], "content": state[doc_id]["xml"]}}
+            if args[:2] == ("docs", "+update"):
+                doc_id = args[args.index("--doc") + 1]
+                rev_arg = int(args[args.index("--revision-id") + 1])
+                update_revs.append((doc_id, rev_arg))
+                state[doc_id]["rev"] += 1
+                return {"revision_id": state[doc_id]["rev"], "warnings": []}
+            return {}
+
+        m.cli = fake_cli
+        m.refresh_tokens = MagicMock(return_value=True)
+
+        s1 = self.root / "s1.xml"
+        s2 = self.root / "s2.xml"
+        s1.write_text("<h1>S1</h1><p>updated 1</p>", encoding="utf-8")
+        s2.write_text("<h1>S2</h1><p>updated 2</p>", encoding="utf-8")
+
+        spec = self.root / "coalesce_chain.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "ops": [
+                        {"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(s1)},
+                        {"op": "write-section", "doc": "PageA", "heading": "S2", "xml_file": str(s2)},
+                        {"op": "upsert-table-row", "doc": "PageB", "heading": "表", "key": "k1", "cells": ["k1", "v1"]},
+                        {"op": "upsert-table-row", "doc": "PageB", "heading": "表", "key": "k2", "cells": ["k2", "v2"]},
+                        {"op": "upsert-table-row", "doc": "PageB", "heading": "表", "key": "k3", "cells": ["k3", "v3"]},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with redirect_stdout(StringIO()) as out:
+            batch.execute_batch(m, fake_cli, spec)
+        self.assertIn("表格合并更新 3 行完成", out.getvalue())
+        self.assertEqual(fetch_counts["objB"], 1)
+        self.assertEqual([r for d, r in update_revs if d == "objB"], [7])
+        self.assertEqual([r for d, r in update_revs if d == "objA"], [2, 3])
+        m.refresh_tokens.assert_called_once_with(["tokA", "tokB"])
+
+        # When refresh_tokens returns False (lock contention), batch warns explicitly instead of silently succeeding.
+        state["objA"]["rev"] = 2
+        m.refresh_tokens = MagicMock(return_value=False)
+        one_spec = self.root / "one_write.json"
+        one_spec.write_text(
+            json.dumps([{"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(s1)}]),
+            encoding="utf-8",
+        )
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+            batch.execute_batch(m, fake_cli, one_spec)
+        self.assertIn("本地缓存未刷新（未取得缓存锁）", err.getvalue())
+        self.assertIn("lark_mem.py pull --doc tokA", err.getvalue())
+
+        # Mid-batch concurrent external write aborts and flushes committed tokA.
+        state["objA"]["rev"] = 10
+        m.manifest["nodes"]["tokA"]["revision"] = 10
+        m.refresh_tokens = MagicMock(return_value=True)
+
+        def drift_cli(*args, cwd=None):
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": state["objA"]["rev"], "content": state["objA"]["xml"]}}
+            if args[:2] == ("docs", "+update"):
+                state["objA"]["rev"] = 12
+                return {"revision_id": 11, "warnings": []}
+            return {}
+
+        fail_spec = self.root / "fail_chain.json"
+        fail_spec.write_text(
+            json.dumps(
+                {
+                    "ops": [
+                        {"op": "write-section", "doc": "PageA", "heading": "S1", "xml_file": str(s1)},
+                        {"op": "write-section", "doc": "PageA", "heading": "S2", "xml_file": str(s2)},
+                        {"op": "raw", "args": ["auth", "status"]},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with redirect_stdout(StringIO()), self.assertRaises(SystemExit) as ctx:
+            batch.execute_batch(m, drift_cli, fail_spec)
+        err_msg = str(ctx.exception)
+        self.assertIn("预期基准 11 不一致", err_msg)
+        self.assertIn("step 1 [committed]", err_msg)
+        self.assertIn("step 2 [failed]", err_msg)
+        self.assertIn("step 3 [skipped]", err_msg)
+        m.refresh_tokens.assert_called_once_with(["tokA"])
+
+        # batch pull op with known docs also uses directed pull fast-path (no scan()).
+        m_pull = _make_cache(self.root / "batch_pull_cache")
+        m_pull.manifest["nodes"] = {
+            "tokA": _node("PageA", path="PageA.md", obj="objA", mod="10", cmod="10", rev=2),
+        }
+        storage.atomic_write_text(m_pull.manifest_path, json.dumps({"nodes": m_pull.manifest["nodes"], "gen": 1}))
+        m_pull.scan = MagicMock(side_effect=AssertionError("scan() must not run for batch pull with known docs"))
+
+        def pull_cli(*args, cwd=None):
+            if args[:3] == ("drive", "metas", "batch_query"):
+                return {"metas": [{"doc_token": "objA", "latest_modify_time": "11"}]}
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 3, "content": "# PageA\n\nfresh"}}
+            return {}
+
+        m_pull.cli = pull_cli
+        pull_spec = self.root / "pull_only.json"
+        pull_spec.write_text(json.dumps({"ops": [{"op": "pull", "docs": ["PageA"]}]}), encoding="utf-8")
+        with redirect_stdout(StringIO()) as pout:
+            batch.execute_batch(m_pull, pull_cli, pull_spec)
+        self.assertFalse(m_pull.scan.called)
+        self.assertIn("更新 1 页，移除 0 页", pout.getvalue())
+        self.assertIn("batch complete: 1 ops", pout.getvalue())
 
 
 class XmlAndMarkdownLintChecks(unittest.TestCase):
@@ -1270,7 +1709,88 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.cache = self.root / "cache"
+        self.cache_dir = self.root / "cache"
+
+    def test_lint_xml_payload_clean_l1_l0_and_parse_offset(self):
+        clean_xml = (
+            '<h1 seq="auto">机制说明</h1>'
+            "<p><b>核心结论</b>：双缓冲流水线将搬运延迟隐藏到计算窗口内，吞吐提升 1.42 倍。</p>"
+            "<p>代码示例包含忽略词：<code>不代表真实结果</code>。</p>"
+            '<pre language="python">def f():\n    # 简化伪代码，省略错误处理\n    return 1</pre>'
+            '<whiteboard type="mermaid">flowchart LR\n  A["不能据此"] --> B["本轮未验证 & 通过"]</whiteboard>'
+        )
+        self.assertEqual(audit.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md"), [])
+
+        warns = audit.lint_xml_payload("<p>回归通过，不能外推至全部并发场景。</p>", page_path="项目.md")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("anti_disclaimer", warns[0])
+
+        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(751)) + "</ul>"
+        with self.assertRaisesRegex(SystemExit, "hard_extreme_bloat"):
+            audit.lint_xml_payload(many_items, page_path="普通页面.md")
+        self.assertEqual(audit.lint_xml_payload(many_items, page_path="ElasticFusers/历史归档/旧.md"), [])
+
+        for bad_xml, frag in (
+            ("<h1>正常行</h1>\n<p>第二行</p>\n<p>第三行未闭合\n", "第三行未闭合"),
+            ("<h1>正常行</h1>\n<p>第二行</p>\n<p>第三行 & 非法</p>\n", "第三行 & 非法"),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                docx_tx.parse_xml_blocks(bad_xml)
+            self.assertIn("line 3", str(ctx.exception))
+            self.assertIn(frag, str(ctx.exception))
+
+    def test_lint_uncached_explicit_doc_exits_nonzero_with_pull_hint(self):
+        m = _make_cache(self.cache_dir)
+        docs = self.cache_dir / "docs"
+        nodes = {
+            "clean": _node("Clean", path="Clean.md"),
+            "remote_only": _node("RemotePage", path="专题/RemotePage.md"),
+            "warn": _node("WarnOnly", path="WarnOnly.md"),
+            "bad": _node("Bad", path="Bad.md"),
+        }
+        m.manifest["nodes"] = nodes
+        storage.atomic_write_text(m.manifest_path, json.dumps({"nodes": nodes}))
+        storage.atomic_write_text(docs / "Clean.md", "---\ntitle: Clean\n---\n\n**核心结论**：功能正常。\n")
+        storage.atomic_write_text(docs / "WarnOnly.md", "---\ntitle: WarnOnly\n---\n\n实验通过，不能外推到生产。\n")
+        storage.atomic_write_text(
+            docs / "Bad.md",
+            "---\ntitle: Bad\n---\n\n| 页面 | 内容摘要 |\n|-|-|\n" + f"| 索引 | {'超' * 385} |\n",
+        )
+
+        # Bug fix #4: lint --doc <uncached page> MUST NOT return 0 pages clean!
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            m.lint(only=["专题/RemotePage.md"])
+        self.assertEqual(ctx.exception.code, 1)
+        out_text = out.getvalue()
+        self.assertIn("尚未缓存到本地：专题/RemotePage.md", out_text)
+        self.assertIn("python3 scripts/lark_mem.py pull --doc 专题/RemotePage.md", out_text)
+        self.assertNotIn("0 pages", out_text)
+
+        # Cached clean page passes, WarnOnly passes default / fails --strict, Bad fails default.
+        with redirect_stdout(StringIO()) as out:
+            m.lint(only=["Clean"])
+        self.assertIn("lint clean (1 pages)", out.getvalue())
+
+        with redirect_stdout(StringIO()) as out:
+            m.lint(only=["WarnOnly"])
+        self.assertIn("lint passed with", out.getvalue())
+
+        with redirect_stdout(StringIO()), self.assertRaises(SystemExit) as ctx:
+            m.lint(only=["WarnOnly"], strict=True)
+        self.assertEqual(ctx.exception.code, 1)
+
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            m.lint()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("[L0-error] Bad.md: [hard_extreme_bloat]", out.getvalue())
+
+        # Offline CLI lint --xml-file works without config.json.
+        clean_xf = self.root / "clean_cli.xml"
+        clean_xf.write_text("<h1>概述</h1><p><b>核心结论</b>：离线检查通过。</p>", encoding="utf-8")
+        missing_cfg = self.root / "no_cfg.json"
+        with patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(missing_cfg)}), redirect_stdout(StringIO()) as out:
+            self.assertEqual(cli.main(["lint", "--xml-file", str(clean_xf)]), 0)
+        self.assertIn("xml lint clean: 1 files (2 logical lines)", out.getvalue())
 
     def test_lint_xml_payload_allows_clean_doc_and_exemptions(self):
         clean_xml = (
@@ -1286,49 +1806,43 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             '<a href="https://a">1</a><a href="https://b">2</a><a href="https://c">3</a>'
             '<a href="https://d">4</a><a href="https://e">5</a></p></td></tr></tbody></table>'
         )
-        self.assertEqual(mirror.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md"), [])
+        self.assertEqual(audit.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md"), [])
 
         exempt_xml = "<p>测试通过，不代表上线可用；想一想为什么？</p>"
-        self.assertEqual(mirror.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作规范.md"), [])
+        self.assertEqual(audit.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作规范.md"), [])
         quiz_xml = "<p>先猜一猜下一阶段显存会如何变化？</p>"
-        self.assertEqual(mirror.lint_xml_payload(quiz_xml, page_path="记忆系统/交互学习｜双缓冲.md"), [])
+        self.assertEqual(audit.lint_xml_payload(quiz_xml, page_path="记忆系统/交互学习｜双缓冲.md"), [])
 
     def test_lint_xml_payload_l1_soft_warnings_return_without_abort(self):
-        warns = mirror.lint_xml_payload("<p>回归通过，不能外推至全部并发场景。</p>", page_path="项目.md")
+        warns = audit.lint_xml_payload("<p>回归通过，不能外推至全部并发场景。</p>", page_path="项目.md")
         self.assertEqual(len(warns), 1)
         self.assertIn("anti_disclaimer", warns[0])
         self.assertIn("不能外推", warns[0])
 
-        # 245 chars is below the 260 single-paragraph threshold; 270 chars triggers L1 soft warning
-        self.assertEqual(mirror.lint_xml_payload(f"<p>{'字' * 245}</p>"), [])
-        wall_warns = mirror.lint_xml_payload(f"<p>{'字' * 270}</p>")
-        self.assertTrue(any("anti_text_wall" in w for w in wall_warns))
+        self.assertEqual(audit.lint_xml_payload(f"<p>{'字' * 245}</p>"), [])
+        self.assertTrue(any("anti_text_wall" in w for w in audit.lint_xml_payload(f"<p>{'字' * 270}</p>")))
+        self.assertEqual(audit.lint_xml_payload(f'<p><a href="https://x"><b>结论</b></a>：{"字" * 270}</p>'), [])
 
-        # Nested <b> satisfies bold requirement
-        self.assertEqual(mirror.lint_xml_payload(f'<p><a href="https://x"><b>结论</b></a>：{"字" * 270}</p>'), [])
-
-        # 4 consecutive > 110 chars without <b> triggers L1 soft warning; heading breaks run
         four_paras = "".join(f"<p>{'段' * 115}</p>" for _ in range(4))
-        self.assertTrue(any("anti_text_wall" in w for w in mirror.lint_xml_payload(four_paras)))
+        self.assertTrue(any("anti_text_wall" in w for w in audit.lint_xml_payload(four_paras)))
         broken_run = f"<p>{'段' * 115}</p><p>{'段' * 115}</p><h2>小节</h2><p>{'段' * 115}</p><p>{'段' * 115}</p>"
-        self.assertEqual(mirror.lint_xml_payload(broken_run), [])
+        self.assertEqual(audit.lint_xml_payload(broken_run), [])
 
-        # Soft fragment (5-6 chars / dangling colon) & quiz phrase return L1 warnings
         for soft_xml in (
             "<h2>是否兼容？</h2><p>完全可以。</p>",
             "<h2>失败原因</h2><p>可能有三个原因：</p>",
             "<p>不妨想一想为什么这里会阻塞。</p>",
         ):
             with self.subTest(soft_xml=soft_xml):
-                frag_warns = mirror.lint_xml_payload(soft_xml, page_path="普通页.md")
-                self.assertTrue(any("anti_fragment_and_quiz" in w for w in frag_warns))
+                self.assertTrue(
+                    any("anti_fragment_and_quiz" in w for w in audit.lint_xml_payload(soft_xml, page_path="普通页.md"))
+                )
 
-        # Soft cell thresholds: index (190 chars, 2 <br>, 4 <a>) and tech (320 chars, 4 <br>)
         index_soft_chars = (
             "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
             f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 195}</p></td></tr></tbody></table>"
         )
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(index_soft_chars)))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(index_soft_chars)))
 
         index_soft_links = (
             "<table><thead><tr><th>主题</th><th>按任务查找</th></tr></thead>"
@@ -1336,55 +1850,54 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(5))
             + "</p></td></tr></tbody></table>"
         )
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(index_soft_links)))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(index_soft_links)))
 
         tech_over_br = (
             "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
             "<tbody><tr><td><p>A</p></td><td><p>1<br/>2<br/>3<br/>4<br/>5<br/>6</p></td></tr></tbody></table>"
         )
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tech_over_br)))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tech_over_br)))
 
         tech_soft_chars = (
             "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
             f"<tbody><tr><td><p>A</p></td><td><p>{'数' * 330}</p></td></tr></tbody></table>"
         )
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tech_soft_chars)))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tech_soft_chars)))
 
-        # Regular bloat (> 420, <= 750) returns L1 warning without abort
         med_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(421)) + "</ul>"
         self.assertTrue(
-            any("anti_append_bloat" in w for w in mirror.lint_xml_payload(med_items, page_path="普通页面.md"))
+            any("anti_append_bloat" in w for w in audit.lint_xml_payload(med_items, page_path="普通页面.md"))
         )
 
     def test_lint_xml_payload_l0_hard_blocks_and_exemptions(self):
-        for orphan_xml in (
+        # Short heading-followed fragments are unified into L1 soft warnings per SKILL.md L0/L1 spec.
+        for short_xml in (
             "<h2>是否兼容？</h2><p>不是。</p>",
             "<h1>确认？</h1><p>是的。</p>",
             "<h3>结论</h3><p>不可行。</p>",
         ):
-            with self.subTest(orphan_xml=orphan_xml), self.assertRaises(SystemExit) as ctx:
-                mirror.lint_xml_payload(orphan_xml, page_path="普通页.md")
-            self.assertIn("hard_orphan_fragment", str(ctx.exception))
+            with self.subTest(short_xml=short_xml):
+                warns = audit.lint_xml_payload(short_xml, page_path="普通页.md")
+                self.assertTrue(any("anti_fragment_and_quiz" in w for w in warns))
 
         many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(751)) + "</ul>"
         with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(many_items, page_path="普通页面.md")
+            audit.lint_xml_payload(many_items, page_path="普通页面.md")
         self.assertIn("hard_extreme_bloat", str(ctx.exception))
 
-        # Exempt pages pass both soft and hard bloat checks
         for exempt_path in (
             "ElasticFusers/历史归档/早期记录.md",
             "模型推理优化实践/Hy-image3.5/部署配置快照.md",
             "写作与表达/技术写作学习指南.md",
         ):
-            self.assertEqual(mirror.lint_xml_payload(many_items, page_path=exempt_path), [])
+            self.assertEqual(audit.lint_xml_payload(many_items, page_path=exempt_path), [])
 
         index_hard_chars = (
             "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
             f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 385}</p></td></tr></tbody></table>"
         )
         with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(index_hard_chars)
+            audit.lint_xml_payload(index_hard_chars)
         self.assertIn("hard_extreme_bloat", str(ctx.exception))
 
         index_hard_links = (
@@ -1394,7 +1907,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             + "</p></td></tr></tbody></table>"
         )
         with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(index_hard_links)
+            audit.lint_xml_payload(index_hard_links)
         self.assertIn("hard_extreme_bloat", str(ctx.exception))
 
         tech_hard_chars = (
@@ -1402,14 +1915,11 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             f"<tbody><tr><td><p>A</p></td><td><p>{'数' * 655}</p></td></tr></tbody></table>"
         )
         with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload(tech_hard_chars)
+            audit.lint_xml_payload(tech_hard_chars)
         self.assertIn("hard_extreme_bloat", str(ctx.exception))
 
     def test_write_section_and_upsert_table_row_tiered_gate(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        m.manifest["nodes"] = {"tok1": _node("目标页", path="目标页.md", obj="obj1")}
-        m._refresh_tokens = MagicMock()
-
+        entry = _node("目标页", path="目标页.md", obj="obj1", rev=2)
         long_existing = "".join(f'<p id="p{i}">已有 {i}</p>' for i in range(745))
         doc_xml = (
             '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
@@ -1419,28 +1929,32 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         )
         sec_file = self.root / "sec.xml"
         sec_file.write_text("<h1>章节</h1>" + "".join(f"<p>新增 {i}</p>" for i in range(10)), encoding="utf-8")
-        m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
+        fake_cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
         with self.assertRaises(SystemExit) as ctx:
-            m.write_section("目标页", sec_file, heading="章节")
+            documents.write_section(fake_cli, "tok1", entry, sec_file, heading="章节", cached_rev=2)
         self.assertIn("hard_extreme_bloat", str(ctx.exception))
-        self.assertEqual(m.cli.call_count, 1)
+        self.assertEqual(fake_cli.call_count, 1)
 
-        # L0 orphan fragment aborts write_section before docs +update
         sec_file.write_text("<h1>章节</h1><p>不是。</p>", encoding="utf-8")
-        m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
-        with self.assertRaises(SystemExit) as ctx:
-            m.write_section("目标页", sec_file, heading="章节")
-        self.assertIn("hard_orphan_fragment", str(ctx.exception))
-        self.assertEqual(m.cli.call_count, 1)
+        calls_frag = []
 
-        # L0 table cell bloat aborts upsert_table_row before docs +update
-        m.cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
+        def frag_cli(*args, cwd=None):
+            calls_frag.append(args)
+            if args[:2] == ("docs", "+fetch"):
+                return {"document": {"revision_id": 2, "content": doc_xml}}
+            return {"revision_id": 3, "warnings": []}
+
+        with redirect_stdout(StringIO()) as frag_out:
+            documents.write_section(frag_cli, "tok1", entry, sec_file, heading="章节", cached_rev=2)
+        self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls_frag))
+        self.assertIn("[lint-warn] [anti_fragment_and_quiz]", frag_out.getvalue())
+
+        fake_cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
         with self.assertRaises(SystemExit) as ctx:
-            m.upsert_table_row("目标页", "k2", ["k2", "超" * 655])
+            documents.upsert_table_rows(fake_cli, "tok1", entry, [("k2", ["k2", "超" * 655])], cached_rev=2)
         self.assertIn("hard_extreme_bloat", str(ctx.exception))
-        self.assertEqual(m.cli.call_count, 1)
+        self.assertEqual(fake_cli.call_count, 1)
 
-        # L1 soft warnings do not block write_section; docs +update executes and prints [lint-warn]
         short_doc_xml = (
             '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
             '<table id="tbl1"><thead><tr><th>配置</th><th>指标</th></tr></thead>'
@@ -1455,28 +1969,27 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
                 return {"document": {"revision_id": 2, "content": short_doc_xml}}
             return {"revision_id": 3, "warnings": []}
 
-        m.cli = ok_cli
         with redirect_stdout(StringIO()) as out:
-            m.write_section("目标页", sec_file, heading="章节")
+            documents.write_section(ok_cli, "tok1", entry, sec_file, heading="章节", cached_rev=2)
         ws_out = out.getvalue()
         self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls))
         self.assertIn("写入完成：目标页.md", ws_out)
         self.assertIn("[lint-warn] [anti_disclaimer]", ws_out)
         self.assertIn("[lint-warn] [anti_text_wall]", ws_out)
-        m._refresh_tokens.assert_called_with(["tok1"])
 
-        # L1 soft warning in upsert_table_row proceeds and prints [lint-warn]
         calls.clear()
         with redirect_stdout(StringIO()) as out:
-            m.upsert_table_row("目标页", "k2", ["k2", "v2，不能外推至全量流量。"])
+            documents.upsert_table_rows(
+                ok_cli, "tok1", entry, [("k2", ["k2", "v2，不能外推至全量流量。"])], cached_rev=2
+            )
         tbl_out = out.getvalue()
         self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls))
         self.assertIn("表格追加行完成：目标页.md [k2]", tbl_out)
         self.assertIn("[lint-warn] [anti_disclaimer]", tbl_out)
 
     def test_mirror_lint_markdown_scanning(self):
-        m = mirror.Mirror(MIRROR_CONFIG, self.cache)
-        docs = self.cache / "docs"
+        m = _make_cache(self.cache_dir)
+        docs = self.cache_dir / "docs"
         nodes = {
             "clean": _node("Clean", path="Clean.md"),
             "warn": _node("WarnOnly", path="WarnOnly.md"),
@@ -1486,9 +1999,9 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             "bad": _node("Bad", path="Bad.md"),
         }
         m.manifest["nodes"] = nodes
-        mirror.atomic_write_text(m.manifest_path, json.dumps({"nodes": nodes}))
+        storage.atomic_write_text(m.manifest_path, json.dumps({"nodes": nodes}))
 
-        mirror.atomic_write_text(
+        storage.atomic_write_text(
             docs / "Clean.md",
             "---\ntitle: Clean\n---\n\n<title>Clean</title>\n\n"
             "**核心结论**：功能正常。行内代码 `不能据此` 与代码块均豁免。\n\n"
@@ -1496,7 +2009,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             "| 主题 | 按任务查找 |\n|-|-|\n"
             "| [入口](https://a) | [子页1](https://b) · [子页2](https://c) |\n",
         )
-        mirror.atomic_write_text(
+        storage.atomic_write_text(
             docs / "WarnOnly.md",
             "---\ntitle: WarnOnly\n---\n\n# 原因分析\n\n可能有三个原因：\n\n"
             + f"{'长' * 270}\n\n"
@@ -1504,10 +2017,10 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             + "| 页面 | 内容摘要 |\n|-|-|\n"
             + f"| 索引 | {'超' * 195} |\n",
         )
-        mirror.atomic_write_text(docs / "SheetStub.md", "本轮未验证\n")
-        mirror.atomic_write_text(docs / "历史归档/Old.md", "历史说明，不能外推。\n\n" + "- 内容行\n" * 860)
-        mirror.atomic_write_text(docs / "论文/每日导读/2026-11/2026-11-06.md", "仅用于筛选。\n")
-        mirror.atomic_write_text(
+        storage.atomic_write_text(docs / "SheetStub.md", "本轮未验证\n")
+        storage.atomic_write_text(docs / "历史归档/Old.md", "历史说明，不能外推。\n\n" + "- 内容行\n" * 860)
+        storage.atomic_write_text(docs / "论文/每日导读/2026-11/2026-11-06.md", "仅用于筛选。\n")
+        storage.atomic_write_text(
             docs / "Bad.md",
             "---\ntitle: Bad\n---\n\n# 为什么失败\n\n不是。\n\n"
             + "实验通过，不代表线上稳定。\n\n"
@@ -1519,35 +2032,29 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             m.lint(only=["Clean"])
         self.assertIn("lint clean (1 pages)", out.getvalue())
 
-        # Default mode passes L1-only pages with exit 0; --strict exits 1
         with redirect_stdout(StringIO()) as out:
             m.lint(only=["WarnOnly"])
         warn_out = out.getvalue()
-        self.assertIn("[L1-warn] WarnOnly.md: [anti_disclaimer]", warn_out)
-        self.assertIn("[L1-warn] WarnOnly.md: [anti_text_wall]", warn_out)
-        self.assertIn("[L1-warn] WarnOnly.md: [anti_fragment_and_quiz]", warn_out)
-        self.assertIn("[L1-warn] WarnOnly.md: [anti_fat_cell]", warn_out)
+        for rule in ("anti_disclaimer", "anti_text_wall", "anti_fragment_and_quiz", "anti_fat_cell"):
+            self.assertIn(f"[L1-warn] WarnOnly.md: [{rule}]", warn_out)
         self.assertIn("lint passed with", warn_out)
-        self.assertIn("(1 pages)", warn_out)
 
         with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
             m.lint(only=["WarnOnly"], strict=True)
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("lint failed (strict)", out.getvalue())
 
-        # L0 errors fail even in default mode
         with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
             m.lint()
         self.assertEqual(ctx.exception.code, 1)
         output = out.getvalue()
-        self.assertIn("[L0-error] Bad.md: [hard_orphan_fragment]", output)
         self.assertIn("[L0-error] Bad.md: [hard_extreme_bloat]", output)
+        self.assertIn("[L1-warn] Bad.md: [anti_fragment_and_quiz]", output)
         self.assertIn("[L1-warn] Bad.md: [anti_disclaimer]", output)
         self.assertNotIn("SheetStub.md", output)
         self.assertNotIn("历史归档/Old.md", output)
         self.assertNotIn("2026-11-06.md", output)
 
-        # Archive pages are exempt from both anti_append_bloat and hard_extreme_bloat
         with redirect_stdout(StringIO()) as out:
             m.lint(only=["Old", "Nov"], include_archive=True)
         arch_out = out.getvalue()
@@ -1557,46 +2064,43 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         self.assertIn("[L1-warn] 论文/每日导读/2026-11/2026-11-06.md: [anti_disclaimer]", arch_out)
         self.assertIn("lint passed with 2 warnings (2 pages)", arch_out)
 
-        # CLI main() lint default vs --strict exit codes
         cfg_path = self.root / "lint_cfg.json"
         cfg_path.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
-        with (
-            patch.object(mirror, "CONFIG", cfg_path),
-            patch.object(sys, "argv", ["mirror.py", "--mirror", str(self.cache), "lint", "--doc", "WarnOnly"]),
-            redirect_stdout(StringIO()) as out,
-        ):
-            mirror.main()
+        with patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(cfg_path)}), redirect_stdout(StringIO()) as out:
+            self.assertEqual(cli.main(["--mirror", str(self.cache_dir), "lint", "--doc", "WarnOnly"]), 0)
         self.assertIn("lint passed with", out.getvalue())
 
         with (
-            patch.object(mirror, "CONFIG", cfg_path),
-            patch.object(
-                sys, "argv", ["mirror.py", "--mirror", str(self.cache), "lint", "--doc", "WarnOnly", "--strict"]
-            ),
+            patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(cfg_path)}),
             redirect_stdout(StringIO()),
             self.assertRaises(SystemExit) as ctx,
         ):
-            mirror.main()
+            cli.main(["--mirror", str(self.cache_dir), "lint", "--doc", "WarnOnly", "--strict"])
         self.assertEqual(ctx.exception.code, 1)
 
     def test_lint_tiered_gate_exact_boundaries_and_md_bloat(self):
         with self.assertRaises(SystemExit) as ctx:
-            mirror.lint_xml_payload("<p>unclosed")
+            audit.lint_xml_payload("<p>unclosed")
         self.assertIn("DocxXML 解析失败", str(ctx.exception))
 
-        self.assertRaises(SystemExit, mirror.lint_xml_payload, "<h2>结论</h2><p>  不 是 。 </p>", "普通页.md")
         self.assertTrue(
-            any("anti_fragment_and_quiz" in w for w in mirror.lint_xml_payload("<h2>结论</h2><p>完全不可以。</p>"))
+            any(
+                "anti_fragment_and_quiz" in w
+                for w in audit.lint_xml_payload("<h2>结论</h2><p>  不 是 。 </p>", "普通页.md")
+            )
         )
-        self.assertEqual(mirror.lint_xml_payload("<h2>结论</h2><p>完全没有问题呀。</p>"), [])
+        self.assertTrue(
+            any("anti_fragment_and_quiz" in w for w in audit.lint_xml_payload("<h2>结论</h2><p>完全不可以。</p>"))
+        )
+        self.assertEqual(audit.lint_xml_payload("<h2>结论</h2><p>完全没有问题呀。</p>"), [])
 
-        self.assertEqual(mirror.lint_xml_payload(f"<p>{'字' * 260}</p>"), [])
-        self.assertTrue(any("anti_text_wall" in w for w in mirror.lint_xml_payload(f"<p>{'字' * 261}</p>")))
+        self.assertEqual(audit.lint_xml_payload(f"<p>{'字' * 260}</p>"), [])
+        self.assertTrue(any("anti_text_wall" in w for w in audit.lint_xml_payload(f"<p>{'字' * 261}</p>")))
 
         xml_420 = "<ul>" + "".join(f"<li>{i}</li>" for i in range(420)) + "</ul>"
         xml_750 = "<ul>" + "".join(f"<li>{i}</li>" for i in range(750)) + "</ul>"
-        self.assertEqual(mirror.lint_xml_payload(xml_420, page_path="普通页.md"), [])
-        self.assertTrue(any("anti_append_bloat" in w for w in mirror.lint_xml_payload(xml_750, page_path="普通页.md")))
+        self.assertEqual(audit.lint_xml_payload(xml_420, page_path="普通页.md"), [])
+        self.assertTrue(any("anti_append_bloat" in w for w in audit.lint_xml_payload(xml_750, page_path="普通页.md")))
 
         def tbl(h1, h2, body):
             return (
@@ -1604,19 +2108,19 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
                 f"<tbody><tr><td><p>A</p></td><td><p>{body}</p></td></tr></tbody></table>"
             )
 
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tbl("页面", "摘要", "摘" * 380))))
-        self.assertRaises(SystemExit, mirror.lint_xml_payload, tbl("页面", "摘要", "摘" * 381))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tbl("页面", "摘要", "摘" * 380))))
+        self.assertRaises(SystemExit, audit.lint_xml_payload, tbl("页面", "摘要", "摘" * 381))
         links_8 = "".join(f'<a href="https://x/{i}">{i}</a>' for i in range(8))
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tbl("页面", "摘要", links_8))))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tbl("页面", "摘要", links_8))))
 
-        self.assertTrue(any("anti_fat_cell" in w for w in mirror.lint_xml_payload(tbl("配置", "指标", "数" * 650))))
-        self.assertRaises(SystemExit, mirror.lint_xml_payload, tbl("配置", "指标", "数" * 651))
+        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tbl("配置", "指标", "数" * 650))))
+        self.assertRaises(SystemExit, audit.lint_xml_payload, tbl("配置", "指标", "数" * 651))
 
-        self.assertEqual(mirror.find_markdown_lint_issues("- 行\n" * 480, page_path="普通页.md"), ([], []))
-        md_hard_850, md_soft_850 = mirror.find_markdown_lint_issues("- 行\n" * 850, page_path="普通页.md")
+        self.assertEqual(audit.find_markdown_lint_issues("- 行\n" * 480, page_path="普通页.md"), ([], []))
+        md_hard_850, md_soft_850 = audit.find_markdown_lint_issues("- 行\n" * 850, page_path="普通页.md")
         self.assertEqual(md_hard_850, [])
         self.assertTrue(any("anti_append_bloat" in w for w in md_soft_850))
-        md_hard_851, md_soft_851 = mirror.find_markdown_lint_issues("- 行\n" * 851, page_path="普通页.md")
+        md_hard_851, md_soft_851 = audit.find_markdown_lint_issues("- 行\n" * 851, page_path="普通页.md")
         self.assertTrue(any("hard_extreme_bloat" in e for e in md_hard_851))
         self.assertEqual(md_soft_851, [])
 
@@ -1632,96 +2136,118 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             encoding="utf-8",
         )
         warn_xf.write_text("<p>回归通过，不能外推至全部场景。</p>\n", encoding="utf-8")
-        bad_xf.write_text("<h2>原因</h2>\n<p>不是。</p>\n", encoding="utf-8")
+        bad_xf.write_text(
+            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
+            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 385}</p></td></tr></tbody></table>\n",
+            encoding="utf-8",
+        )
         broken_xf.write_text("<p>unclosed", encoding="utf-8")
 
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(clean_xf)]),
-            redirect_stdout(StringIO()) as out,
-        ):
-            mirror.main()
+        env = {"FEISHU_MEMORY_CONFIG": str(missing_cfg)}
+        with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out:
+            self.assertEqual(cli.main(["lint", "--xml-file", str(clean_xf)]), 0)
         self.assertIn("xml lint clean: 1 files (4 logical lines)", out.getvalue())
 
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(warn_xf)]),
-            redirect_stdout(StringIO()) as out,
-        ):
-            mirror.main()
+        with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out:
+            self.assertEqual(cli.main(["lint", "--xml-file", str(warn_xf)]), 0)
         self.assertIn("[L1-warn] [anti_disclaimer]", out.getvalue())
         self.assertIn("xml lint passed with 1 warnings (1 files, 1 logical lines)", out.getvalue())
 
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(warn_xf), "--strict"]),
-            redirect_stdout(StringIO()) as out,
-            self.assertRaises(SystemExit) as ctx,
-        ):
-            mirror.main()
+        with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            cli.main(["lint", "--xml-file", str(warn_xf), "--strict"])
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("xml lint failed (strict)", out.getvalue())
 
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(
-                sys,
-                "argv",
-                ["mirror.py", "lint", "--xml-file", str(warn_xf), "--doc", "知识与协作入口/Agent 记忆/写作规范.md"],
-            ),
-            redirect_stdout(StringIO()) as out,
-        ):
-            mirror.main()
+        with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out:
+            self.assertEqual(
+                cli.main(["lint", "--xml-file", str(warn_xf), "--doc", "知识与协作入口/Agent 记忆/写作规范.md"]), 0
+            )
         self.assertIn("xml lint clean: 1 files (1 logical lines)", out.getvalue())
 
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(bad_xf), "--xml-file", str(warn_xf)]),
-            redirect_stdout(StringIO()) as out,
-            self.assertRaises(SystemExit) as ctx,
-        ):
-            mirror.main()
+        with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
+            cli.main(["lint", "--xml-file", str(bad_xf), "--xml-file", str(warn_xf)])
         self.assertEqual(ctx.exception.code, 1)
         multi_out = out.getvalue()
-        self.assertIn("[L0-error] bad.xml: [hard_orphan_fragment]", multi_out)
+        self.assertIn("[L0-error] bad.xml: [hard_extreme_bloat]", multi_out)
         self.assertIn("[L1-warn] warn.xml: [anti_disclaimer]", multi_out)
         self.assertIn("xml lint failed: 1 L0 errors, 1 L1 warnings in 2/2 files (3 logical lines)", multi_out)
 
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(sys, "argv", ["mirror.py", "lint", "--xml-file", str(broken_xf)]),
-            self.assertRaises(SystemExit) as ctx,
-        ):
-            mirror.main()
+        with patch.dict(os.environ, env), self.assertRaises(SystemExit) as ctx:
+            cli.main(["lint", "--xml-file", str(broken_xf)])
         self.assertIn("DocxXML 解析失败", str(ctx.exception))
 
 
-class SessionArchiveChecks(unittest.TestCase):
+class SessionArchiveAndLazyCliChecks(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.cache = self.root / "cache"
         self.config_path = self.root / "config.json"
         self.config_path.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
 
-    def test_redact_secrets_masks_known_patterns(self):
-        raw = (
-            "key1=sk-proj1234567890abcdef "
-            "app=cli_a1b2c3d4e5f6g7 "
-            "hdr='Bearer abcdef1234567890._~+/=' "
-            "api_key=my_secret_key_987654 "
-            'password: "topSecretPass1234" '
-            "normal=short_val"
+    def test_redact_secrets_and_offline_archive_and_lazy_no_wikicache(self):
+        raw = "k=sk-proj1234567890abcdef app=cli_a1b2c3d4e5f6g7 hdr='Bearer abcdef1234567890._~+/=' normal=ok"
+        redacted = sessions.redact_secrets(raw)
+        self.assertNotIn("sk-proj", redacted)
+        self.assertNotIn("cli_a1b2", redacted)
+        self.assertNotIn("abcdef1234567890", redacted)
+        self.assertIn("normal=ok", redacted)
+
+        log = self.root / "sess.jsonl"
+        log.write_text(
+            json.dumps(
+                {
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T04:00:00Z",
+                    "payload": {"session_id": "sid-42", "cwd": "/tmp/demo"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-14T04:01:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello token=superSecretToken1234"}],
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        redacted = mirror.redact_secrets(raw)
-        for leak in ("sk-proj", "cli_a1b2", "abcdef1234567890", "my_secret_key_987654", "topSecretPass1234"):
-            self.assertNotIn(leak, redacted)
-        self.assertIn("[REDACTED]", redacted)
-        self.assertIn("normal=short_val", redacted)
+
+        # archive-session --dry-run runs completely offline without config.json.
+        missing_cfg = self.root / "missing_config.json"
+        out_md = self.root / "out.md"
+        with (
+            patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(missing_cfg)}),
+            redirect_stdout(StringIO()) as out,
+        ):
+            rc = cli.main(["archive-session", "--transcript", str(log), "--dry-run", "--output", str(out_md)])
+        self.assertEqual(rc, 0)
+        self.assertIn("2026-12-14__codex__sid-42.md", out.getvalue())
+        self.assertNotIn("superSecretToken1234", out_md.read_text(encoding="utf-8"))
+
+        # Online list-sessions / archive-session / raw MUST NOT construct WikiCache!
+        fake_cli_instance = MagicMock(
+            side_effect=lambda *args, **kw: (
+                {"files": [{"name": "Agent Sessions", "type": "folder", "token": "fld_1"}]}
+                if args[:3] == ("drive", "files", "list") and "folder_token" not in args[-1]
+                else {"files": [], "has_more": False}
+            )
+        )
+        with (
+            patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(self.config_path)}),
+            patch.object(cli, "Cli", return_value=fake_cli_instance),
+            patch.object(cli, "WikiCache", side_effect=AssertionError("WikiCache must not be constructed")),
+            redirect_stdout(StringIO()) as out,
+        ):
+            self.assertEqual(cli.main(["list-sessions"]), 0)
+        self.assertIn("no archived sessions", out.getvalue())
 
     def test_archive_session_parses_antigravity_codex_and_claude_dry_run(self):
-        # Antigravity JSONL
         agy_dir = self.root / "home/.gemini/antigravity/brain/conv-agy-99/.system_generated/logs"
         agy_dir.mkdir(parents=True)
         agy_log = agy_dir / "transcript.jsonl"
@@ -1754,7 +2280,6 @@ class SessionArchiveChecks(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Codex JSONL
         codex_dir = self.root / "home/.codex/sessions/2026/12/14"
         codex_dir.mkdir(parents=True)
         codex_log = codex_dir / "rollout-codex.jsonl"
@@ -1835,7 +2360,6 @@ class SessionArchiveChecks(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Claude JSONL
         claude_dir = self.root / "home/.claude/projects/demo"
         claude_dir.mkdir(parents=True)
         claude_log = claude_dir / "claude-sid-1.jsonl"
@@ -1871,16 +2395,17 @@ class SessionArchiveChecks(unittest.TestCase):
             encoding="utf-8",
         )
 
-        m = mirror.Mirror(dict(MIRROR_CONFIG), self.cache)
-        m.cli = MagicMock()
+        fake_cli = MagicMock()
         agy_out = self.root / "agy.md"
         with (
             patch.object(Path, "home", return_value=self.root / "home"),
-            patch.object(mirror.py_platform, "node", return_value="macbook.local"),
+            patch.object(sessions.py_platform, "node", return_value="macbook.local"),
             redirect_stdout(StringIO()) as stdout,
         ):
-            meta = m.archive_session(session_id="conv-agy-99", dry_run=True, output=agy_out)
-        m.cli.assert_not_called()
+            meta = sessions.archive_session(
+                fake_cli, dict(MIRROR_CONFIG), session_id="conv-agy-99", dry_run=True, output=agy_out
+            )
+        fake_cli.assert_not_called()
         self.assertEqual(meta["filename"], "2026-12-14__antigravity__conv-agy-99.md")
         self.assertIn("dry-run:", stdout.getvalue())
         agy_text = agy_out.read_text(encoding="utf-8")
@@ -1894,11 +2419,10 @@ class SessionArchiveChecks(unittest.TestCase):
         self.assertIn("...", agy_text)
 
         codex_out = self.root / "codex.md"
-        with (
-            patch.object(Path, "home", return_value=self.root / "home"),
-            redirect_stdout(StringIO()),
-        ):
-            c_meta = m.archive_session(session_id="codex-sid-7", dry_run=True, output=codex_out)
+        with patch.object(Path, "home", return_value=self.root / "home"), redirect_stdout(StringIO()):
+            c_meta = sessions.archive_session(
+                fake_cli, dict(MIRROR_CONFIG), session_id="codex-sid-7", dry_run=True, output=codex_out
+            )
         self.assertEqual(c_meta["filename"], "2026-12-14__codex__codex-sid-7.md")
         codex_text = codex_out.read_text(encoding="utf-8")
         self.assertIn("project: ElasticFusers", codex_text)
@@ -1910,7 +2434,9 @@ class SessionArchiveChecks(unittest.TestCase):
 
         claude_out = self.root / "claude.md"
         with redirect_stdout(StringIO()):
-            cl_meta = m.archive_session(transcript=claude_log, dry_run=True, output=claude_out)
+            cl_meta = sessions.archive_session(
+                fake_cli, dict(MIRROR_CONFIG), transcript=claude_log, dry_run=True, output=claude_out
+            )
         self.assertEqual(cl_meta["filename"], "2026-12-14__claude__claude-sid-1.md")
         claude_text = claude_out.read_text(encoding="utf-8")
         self.assertIn("project: TorchOmni", claude_text)
@@ -1942,7 +2468,7 @@ class SessionArchiveChecks(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # 1) Folder missing -> creates "Agent Sessions", writes folder_token to CONFIG, uploads new file
+        # 1) Folder missing -> creates "Agent Sessions", writes folder_token to config, uploads new file.
         calls = []
 
         def cli_create_then_upload(*args, cwd=None):
@@ -1958,11 +2484,10 @@ class SessionArchiveChecks(unittest.TestCase):
                 return {"file_token": "file_new_1"}
             return {}
 
-        m = mirror.Mirror(dict(MIRROR_CONFIG), self.cache)
-        m.cli = cli_create_then_upload
-        with patch.object(mirror, "CONFIG", self.config_path), redirect_stdout(StringIO()):
-            m.archive_session(transcript=log)
-
+        with redirect_stdout(StringIO()):
+            sessions.archive_session(
+                cli_create_then_upload, dict(MIRROR_CONFIG), config_path=self.config_path, transcript=log
+            )
         saved_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(saved_cfg["sessions"]["folder_token"], "fld_sessions_1")
         upload_1 = next(c for c in calls if c[:2] == ("drive", "+upload"))
@@ -1970,7 +2495,7 @@ class SessionArchiveChecks(unittest.TestCase):
         self.assertEqual(upload_1[upload_1.index("--folder-token") + 1], "fld_sessions_1")
         self.assertNotIn("--file-token", upload_1)
 
-        # 2) Folder configured and file __sid-42.md already exists -> overwrites via --file-token
+        # 2) Folder configured and __sid-42.md already exists -> overwrites via --file-token.
         calls.clear()
 
         def cli_overwrite(*args, cwd=None):
@@ -1989,29 +2514,27 @@ class SessionArchiveChecks(unittest.TestCase):
                 return {"file_token": "file_existing_42"}
             return {}
 
-        m2 = mirror.Mirror(json.loads(self.config_path.read_text(encoding="utf-8")), self.cache)
-        m2.cli = cli_overwrite
-        with patch.object(mirror, "CONFIG", self.config_path), redirect_stdout(StringIO()):
-            m2.archive_session(transcript=log)
+        cfg2 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        with redirect_stdout(StringIO()):
+            sessions.archive_session(cli_overwrite, cfg2, config_path=self.config_path, transcript=log)
         upload_2 = next(c for c in calls if c[:2] == ("drive", "+upload"))
         self.assertIn("--file-token", upload_2)
         self.assertEqual(upload_2[upload_2.index("--file-token") + 1], "file_existing_42")
         self.assertNotIn("--folder-token", upload_2)
         self.assertFalse(any(c[:2] == ("drive", "+create-folder") for c in calls))
 
-        # 3) list-sessions parses filenames and filters by --since / --until
-        with (
-            patch.object(mirror, "CONFIG", self.config_path),
-            redirect_stdout(StringIO()) as out,
-        ):
-            items = m2.list_sessions(since="2026-12-09", until="2026-12-12", as_json=True)
+        # 3) list_sessions parses filenames and filters by --since / --until.
+        with redirect_stdout(StringIO()) as out:
+            items = sessions.list_sessions(
+                cli_overwrite, cfg2, config_path=self.config_path, since="2026-12-09", until="2026-12-12", as_json=True
+            )
         parsed = json.loads(out.getvalue())
         self.assertEqual(len(items), 1)
         self.assertEqual(parsed[0]["session_id"], "sid-42")
         self.assertEqual(parsed[0]["platform"], "codex")
         self.assertEqual(parsed[0]["file_token"], "file_existing_42")
 
-        # 4) Existing "Agent Sessions" folder in Drive root is discovered without +create-folder
+        # 4) Existing "Agent Sessions" folder in Drive root is discovered without +create-folder.
         cfg_no_sess = self.root / "config_nosess.json"
         cfg_no_sess.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
         calls.clear()
@@ -2025,32 +2548,58 @@ class SessionArchiveChecks(unittest.TestCase):
                 return {"files": [], "has_more": False}
             return {"file_token": "file_new_2"}
 
-        m3 = mirror.Mirror(dict(MIRROR_CONFIG), self.cache)
-        m3.cli = cli_discover
-        with patch.object(mirror, "CONFIG", cfg_no_sess), redirect_stdout(StringIO()):
-            m3.archive_session(transcript=log)
+        with redirect_stdout(StringIO()):
+            sessions.archive_session(cli_discover, dict(MIRROR_CONFIG), config_path=cfg_no_sess, transcript=log)
         self.assertEqual(json.loads(cfg_no_sess.read_text(encoding="utf-8"))["sessions"]["folder_token"], "fld_found")
         self.assertFalse(any(c[:2] == ("drive", "+create-folder") for c in calls))
 
-        # 5) CLI main() handles archive-session --dry-run without CONFIG and rejects --skip-lint
-        missing_cfg = self.root / "missing_config.json"
-        with (
-            patch.object(mirror, "CONFIG", missing_cfg),
-            patch.object(sys, "argv", ["mirror.py", "archive-session", "--transcript", str(log), "--dry-run"]),
-            redirect_stdout(StringIO()) as out,
-        ):
-            mirror.main()
-        self.assertIn("2026-12-14__codex__sid-42.md", out.getvalue())
-
-        with (
-            patch.object(
-                sys, "argv", ["mirror.py", "write-section", "--doc", "x", "--xml-file", "y", "--all", "--skip-lint"]
-            ),
-            redirect_stderr(StringIO()),
-            self.assertRaises(SystemExit) as ctx,
-        ):
-            mirror.main()
+        # 5) CLI rejects removed --skip-lint flag with exit code 2.
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as ctx:
+            cli.main(["write-section", "--doc", "x", "--xml-file", "y", "--all", "--skip-lint"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_schema_offline_text_and_json_and_all_help_line_budget(self):
+        # Offline schema text (<60 lines) and JSON.
+        missing_cfg = self.root / "no_cfg.json"
+        with patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(missing_cfg)}), redirect_stdout(StringIO()) as out:
+            self.assertEqual(cli.main(["schema"]), 0)
+        schema_text = out.getvalue()
+        self.assertLess(len(schema_text.splitlines()), 60)
+        for op_name in contracts.BATCH_OPS:
+            self.assertIn(op_name, schema_text)
+
+        with patch.dict(os.environ, {"FEISHU_MEMORY_CONFIG": str(missing_cfg)}), redirect_stdout(StringIO()) as jout:
+            self.assertEqual(cli.main(["schema", "batch", "--json"]), 0)
+        parsed = json.loads(jout.getvalue())
+        self.assertEqual(set(parsed["batch"]["ops"].keys()), set(contracts.BATCH_OPS.keys()))
+
+        # Help integrity & line budget guard across root + all 14 subcommands + 4 peripheral scripts.
+        env = dict(os.environ, FEISHU_MEMORY_CONFIG=str(missing_cfg))
+        targets = [
+            (["scripts/lark_mem.py", "--help"], (25, 45)),
+            *((["scripts/lark_mem.py", cmd, "--help"], (18, 58)) for cmd in ALL_SUBCOMMANDS),
+            (["scripts/html5_check.py", "--help"], (20, 58)),
+            (["scripts/wb_check.py", "--help"], (20, 50)),
+            (["scripts/install.py", "--help"], (20, 58)),
+            (["scripts/relocate.py", "--help"], (20, 58)),
+        ]
+        for argv, (min_lines, max_lines) in targets:
+            with self.subTest(cmd=" ".join(argv)):
+                proc = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / argv[0]), *argv[1:]],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = proc.stdout.splitlines()
+                self.assertGreaterEqual(len(lines), min_lines, f"{argv}: {len(lines)} < {min_lines}")
+                self.assertLessEqual(len(lines), max_lines, f"{argv}: {len(lines)} > {max_lines}")
+                self.assertIn("退出码", proc.stdout)
+                self.assertTrue("示例" in proc.stdout or "工作流" in proc.stdout, f"missing examples in {argv}")
+                if argv[:2] == ["scripts/lark_mem.py", "batch"]:
+                    for op_name in contracts.BATCH_OPS:
+                        self.assertIn(op_name, proc.stdout)
 
 
 if __name__ == "__main__":

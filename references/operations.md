@@ -1,55 +1,50 @@
 # 读写操作
 
-主 Agent 直接调用 `mirror.py`（优先）与 `lark-cli`。以下命令中 `PROFILE`、`SPACE_ID` 自动取自 `~/.config/feishu-memory/config.json`；常规 Docx/Wiki/表格/Mermaid 操作与离线 XML 预检已由本页 100% 覆盖，**主控与子 Agent 严禁读取 `scripts/mirror.py` 等源码文件查用法（非开发该脚本本身时零源码读取），亦禁止在主会话预读 `lark-doc`、`lark-drive`、`lark-wiki`、`lark-shared` 等底层技能手册**。在 Codex 受限沙箱（`workspace-write` / `read-only`）中首轮即传 `sandbox_permissions="require_escalated"`，且**严禁在提权命令末尾拼接 `>` 重定向或 `<<` Heredoc**（改用下方 `mirror.py dump-section`、`raw --out` 或 `batch` 纯参数命令，确保 100% 命中 `~/.codex/rules/feishu-memory.rules` 免审放行，零 Guardian Token 开销）。
+主 Agent 直接调用 `lark_mem.py`（优先）与公开 `lark-cli`。`PROFILE` 与 `SPACE_ID` 自动取自 `~/.config/feishu-memory/config.json`，`lark_mem.py` 通过公开 `lark-cli` 入口调用（支持 `FEISHU_LARK_CLI` 环境变量覆盖）。常规操作优先通过本页、`python3 scripts/lark_mem.py schema`、`python3 scripts/lark_mem.py <command> --help` 与 `--dry-run` 闭环，未覆盖的底层边缘行为允许定向查阅对应参考章节或目标函数。在 Codex 受限沙箱（`workspace-write` / `read-only`）中首轮即传 `sandbox_permissions="require_escalated"`，并用 `lark_mem.py dump-section`、`raw --out` 或 `batch` 纯参数命令替代 Shell `>` 重定向或 `<<` Heredoc。
 
-## 本地工作目录
+## 本地工作目录与缓存结构
 
-飞书草稿、下载资源、预览和临时 `.mmd`/`.xml` 文件统一放在系统临时目录（如 `/tmp`）。使用 `docs +script --command init-draft` 前，显式将命令工作目录设为系统临时目录，使生成的 `draft_*_folder` 落在项目目录之外；`--content @./file` 仅接受当前工作目录下的相对路径。
+飞书草稿、下载资源、预览和临时 `.mmd`/`.xml` 文件统一放在系统临时目录（如 `/tmp`）；调用 `docs +script --command init-draft` 前将工作目录设为 `/tmp`，`--content @./file` 仅接受当前工作目录下的相对路径。本地只读 Markdown 缓存位于 `~/.cache/feishu-memory/<space_id>/docs/`，目录索引与节点元数据分别位于 `~/.cache/feishu-memory/<space_id>/TREE.md` 与 `manifest.json`；缓存仅供 `rg` 与按行读取，写回始终基于远端富格式 DocxXML。
 
-## 懒加载缓存与原子写回（`mirror.py`）
-
-`scripts/mirror.py` 维护 `~/.cache/feishu-memory/<space_id>` 下的轻量 Markdown 缓存、实时目录树 `TREE.md` 与单步富 XML 写回封装，内置非阻塞文件锁与 `manifest.json` 增量合并以支持多 Agent 并发运行。
+## 懒加载缓存与原子写回（`lark_mem.py`）
 
 | 命令 | 作用 |
 | --- | --- |
-| `mirror.py sync [--check-update]` | 启动默认命令：并行同步目录树元数据，仅拉取有变化的核心规范页，刷新 `TREE.md`，并按 24h TTL 执行非阻塞 Git 快进更新与 `lark-cli` 版本检查（`--check-update` 强制立即检查） |
-| `mirror.py status` | 对比远端变更，列出新增、修改、移动与删除页面，不拉取正文 |
-| `mirror.py pull --scope 目录` | 懒加载指定目录/子树下未缓存或有变更的页面（6 线程并发） |
-| `mirror.py pull --doc 页面` | 强制刷新指定页面（支持 token、URL、路径或标题，可重复） |
-| `mirror.py pull --summary` | 拉取全库所有未缓存或变更页面并输出简报 |
-| `mirror.py locate 页面 文字` | 定位标题对应章节可用于 `block_replace` 的 block 范围，标出无 ID 列表与原生画板 |
-| `mirror.py dump-section --doc 页面 (--heading 标题 \| --all) --out /tmp/sec.xml [--keep-ids]` | **低 Output Token 增量改写起点**：将线上章节或整篇富格式 DocxXML 按块/表格行/列表项逐行排版导出至 `/tmp/sec.xml`（默认剥离只读 `id`/`seq-marker` 并还原内联 Mermaid，可直接通过 `edit_file` 局部打补丁后交回 `write-section`） |
-| `mirror.py write-section --doc 页面 --heading 标题 --xml-file /tmp/sec.xml` | 单步原子替换目标章节（传 `--all` 整篇替换）：内置两级写前门禁（**L0 硬拦截**资源误毁、标题下 ≤4 字截断残句、>750 逻辑行极端膨胀与 >380 字撑爆索引格；**L1 软告警**以 `[lint-warn]` 提示免责套话、缺粗体文本墙与 >420 行拆页建议而不阻断写入），自动抽离 Mermaid 并刷新单页缓存 |
-| `mirror.py upsert-table-row --doc 页面 [--heading 标题] --key 首列键 --cells-json '[...]'` | 按首列纯文本匹配更新或追加表格行，执行 L0/L1 分级单元格检查，完整保留原表 `<colgroup>` 列宽与现有样式属性并快速刷新单页缓存 |
-| `mirror.py batch --spec-file /tmp/ops.json` | **多操作单回合批处理（高 ROI 首选）**：在单次进程调用内顺序执行多项 `dump-section`、`write-section`、`upsert-table-row`、`pull`、`raw`、`lint` 操作，合并刷新变更页缓存并输出紧凑回执，消除多轮串行前缀重扫与重复目录树扫描 |
-| `mirror.py raw [--out /tmp/res.json] [--cwd /tmp] [--no-user] -- <lark-cli 参数...>` | **零重定向 `lark-cli` 透传**：自动补齐 `--profile`、身份与限流退避；传 `--out` 时直接原子落盘完整响应并仅打印单行摘要（`~20` Token），避免 Shell `>` 重定向破坏 Codex `prefix_rule` 匹配触发 Guardian 审批 |
-| `mirror.py lint [--xml-file /tmp/sec.xml \| --doc 页面 \| --scope 目录 \| --all] [--strict]` | **离线 XML 草稿预检**（传 `--xml-file`，可配 `--doc` 指定豁免上下文，免联网免读 `mirror.py` 源码）或扫描本地缓存页面的分级质量门禁（默认仅 L0 硬错误返回非零退出码；传 `--strict` 时 L1 一并返回非零退出码） |
-| `mirror.py archive-session [--transcript 路径] [--session-id ID] [--platform 平台] [--project 项目]` | 响应“收尾至飞书中”口令：确定性提取会话对话与工具摘要、正则脱敏凭据后，按 `<YYYY-MM-DD>__<platform>__<session_id>.md` 幂等上传/覆盖至私有云盘 `Agent Sessions` 文件夹 |
-| `mirror.py list-sessions [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]` | 按日期区间查询私有云盘 `Agent Sessions` 下的归档会话清单，供每周一自动维护确定性拉取跨机增量 |
+| `lark_mem.py sync [--check-update]` | 同步目录树元数据，仅拉取有变化的核心规范页，刷新 `TREE.md` 与被动 CLI 版本提示；仅显式传 `--check-update` 时执行 `git pull --ff-only` 检查 |
+| `lark_mem.py status` | 对比远端变更，列出新增、修改、移动与删除页面，不拉取正文 |
+| `lark_mem.py resolve 查询... [--json]` | 零网络开销查询本地 `manifest.json`，输出 `docs/...` 相对路径、绝对路径、`node_token`、`obj_token` 与 `revision`（多候选时列出候选清单并报错） |
+| `lark_mem.py schema [batch\|xml\|all] [--json]` | 离线输出 `<60` 行紧凑规范（或 `--json` 结构化契约），覆盖全部 `batch` op 字段、布尔类型约束与 DocxXML 自动归一化承诺 |
+| `lark_mem.py pull --doc 页面 [--summary]` | 定向刷新指定页面：若所有目标唯一命中本地 `manifest.json` 则跳过全库树扫描直接拉取（含 `--summary` 简报模式），并在回执中输出 `docs/...` 路径；未命中或远端节点失效时自动回退全树扫描 |
+| `lark_mem.py pull --scope 目录` | 懒加载指定目录/子树下未缓存或有变更的页面（6 线程并发）；`pull --summary` 拉取全库变更页并输出简报 |
+| `lark_mem.py locate 页面 文字` | 定位标题对应章节可用于 `block_replace` 的 block 范围，标出无 ID 列表与原生画板 |
+| `lark_mem.py dump-section --doc 页面 (--heading 标题 \| --all) --out /tmp/sec.xml [--keep-ids] [--wire-format]` | 导出逐行排版的线上富 DocxXML：首行自动注入安全元数据头 `<!-- feishu-memory:v1 obj=... rev=... scope=... -->`，将代码块还原为多行 `<pre><code>\n...\n</code></pre>`（`--wire-format` 保留单行 `<br />`），并将飞书 `rgba(245,246,247,0.9)` / `rgb(240,244,255)` 逆映射为 `light-gray` / `light-blue` |
+| `lark_mem.py write-section --doc 页面 (--heading 标题 \| --all) --xml-file /tmp/sec.xml [--dry-run]` | 单步原子替换章节或整篇：自动剥离元数据注释、归一化多行 `<pre>`、抽离 Mermaid 并为未着色 `subgraph` 注入双主题对比度样式；按 `Counter` 多重集校验 `<img>`/`<source>` 守恒（保留原图改正文直接放行）并执行 L0/L1 分级门禁；`--dry-run` 仅校验范围、资源与门禁不落远端 |
+| `lark_mem.py upsert-table-row --doc 页面 [--heading 标题] [--table-index N] --key 首列键 --cells-json '[...]' [--dry-run]` | 按首列纯文本更新或追加表格行，保留原表 `<colgroup>` 与样式属性，支持单元格非恶化校验与 `--dry-run` |
+| `lark_mem.py batch --spec-file /tmp/ops.json [--dry-run]` | 单进程顺序执行多项 `dump-section`、`write-section`、`upsert-table-row`、`pull`、`raw`、`lint`：前置全量静态校验（退出码 `2`），自动合并同一 `(doc, heading, table_index)` 连续多条 `upsert-table-row`（含 `--dry-run`），串联真实 `revision_id` 闭环乐观锁，`--dry-run` 零远端写且零写盘，中途失败刷新已提交脏页缓存并输出 `[committed/failed/skipped]` 诊断 |
+| `lark_mem.py raw [--out /tmp/res.json] [--cwd /tmp] [--no-user] -- <lark-cli 参数...>` | 透传公开 `lark-cli` 并自动补齐 `--profile`、身份与限流退避；传 `--out` 时原子落盘完整响应并仅打印单行摘要 |
+| `lark_mem.py lint [--xml-file /tmp/sec.xml \| --doc 页面 \| --scope 目录 \| --all] [--strict]` | 离线检查本地 DocxXML 草稿或已缓存 Markdown 页面（显式 `--doc` 未缓存时给出 `pull` 恢复命令并返回退出码 `1`）；默认仅 L0 硬错误返回非零退出码，`--strict` 将 L1 告警一并视为失败 |
+| `lark_mem.py archive-session [--transcript 路径] [--session-id ID] [--platform 平台] [--project 项目]` | 确定性提取跨平台会话并脱敏凭据，幂等上传/覆盖至私有云盘 `Agent Sessions` |
+| `lark_mem.py list-sessions [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]` | 按日期区间列出私有云盘 `Agent Sessions` 中的已归档会话清单 |
 
-`write-section` 与 `upsert-table-row` 默认校验本地已缓存的基准 `revision_id`（远端偏离时中止并提示先 `pull --doc`），支持传 `--revision-id REV` 指定预期远端基准，或传 `--force-latest` 直接基于远端最新版本写入。`batch --spec-file /tmp/ops.json` 接受顶层数组或 `{"ops": [...]}`，标准字段示例如下（无需查阅 `mirror.py` 源码）：
+`write-section` 与 `upsert-table-row` 默认校验本地缓存基准 `revision_id`（偏离时中止），支持 `--revision-id REV` 显式指定基准或 `--force-latest` 跳过本地缓存校验。`batch` 接受 JSON 数组或 `{"ops": [...]}`，交互写回示例如下（完整字段随时运行 `lark_mem.py schema batch` 或 `lark_mem.py batch --help` 查看）：
 
 ```json
 [
   {"op": "dump-section", "doc": "项目/实验.md", "heading": "实测结论", "out": "/tmp/sec.xml"},
-  {"op": "lint", "xml_files": ["/tmp/sec.xml"], "doc": "项目/实验.md", "strict": true},
+  {"op": "lint", "xml_files": ["/tmp/sec.xml"], "doc": "项目/实验.md"},
   {"op": "write-section", "doc": "项目/实验.md", "heading": "实测结论", "xml_file": "/tmp/sec.xml"},
   {"op": "upsert-table-row", "doc": "项目.md", "heading": "子页索引", "key": "实验", "cells": ["<a href=\"...\">实验</a>", "已验证"]},
   {"op": "raw", "out": "/tmp/raw.json", "cwd": "/tmp", "args": ["docs", "+fetch", "--doc", "TOKEN", "--detail", "full"]},
   {"op": "pull", "docs": ["项目.md"], "summary": true},
-  {"op": "lint", "docs": ["项目/实验.md", "项目.md"], "strict": true}
+  {"op": "lint", "docs": ["项目/实验.md", "项目.md"]}
 ]
 ```
 
-**草稿编写与修补反膨胀纪律（严控 Output Token）**：
-- **增量导出打补丁优先**：修改已有页面（保留大部分表格/Mermaid/链接、仅局部合并或改写 <70% 内容）时，一律先 `dump-section --out /tmp/sec.xml` 再用 `edit_file` 局部替换变更行，禁止从零手写回显整章无变动的富 XML。
-- **直用 `write_file` + `edit_file`，禁用 Heredoc 与整篇重吐**：新建 `/tmp/*.xml` 直接调宿主 `write_file` 工具（**严禁在终端命令中写 `cat << 'EOF'` 或拼几百行 Python 字符串生成脚本**）；一旦 `/tmp/*.xml` 已落盘，修复 `lint --xml-file` 报错、收敛 `[lint-warn]` 或微调数字时，**必须调用 `edit_file` 仅替换目标行，严禁调用 `write_file(Overwrite=True)` 把整份草稿重新输出一遍**。
-
-本地缓存仅供只读检索（`rg` 与按行读取）。Markdown 导出不保留文字颜色、高亮块颜色与下划线，写回时必须基于远端富格式 DocxXML 操作。
+**草稿修补与错误诊断**：修改既有章节先 `dump-section` 再用 `edit_file` 局部修改；新建 `/tmp/*.xml` 直接用 `write_file`，后续修复门禁告警用 `edit_file` 局部打补丁而非整篇重写。目标命中多页时报错直接列出前 10 个候选 `path [node_token]`，未找到 `--heading` 时列出文档全部 `h1..h3` 标题，XML 语法错自动扣除 `<root>` 偏移并回显出错行原文。
 
 ## 细粒度远端读取与局部写回
 
-当需要锚点后插入、行内短文本替换或跨无 ID 列表分段替换时，用 `mirror.py locate` 或 `docs +fetch --scope section --detail with-ids` 获取目标块最新 XML 与 `revision_id`；写入时务必传入 `--revision-id`。版本冲突时重新读取合并，每次结构变更后旧 block ID 失效。
+当需要锚点后插入、行内短文本替换或跨无 ID 列表分段替换时，用 `lark_mem.py locate` 或 `docs +fetch --scope section --detail with-ids` 获取目标块最新 XML 与 `revision_id`；写入时传入 `--revision-id`，每次结构变更后旧 block ID 失效。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -65,29 +60,34 @@
 | 重命名页面 | `drive +update-title --url WIKI_URL --title 新标题` |
 
 **写回约束**：
-- **禁止表外追加**：含索引表或状态表的页面，新增或变更必须直接修改表格内部；日常同主题更新允许直接重写合并章节。
+- **代码块换行与 `<code>` 包裹**：飞书 DocxXML 标准格式为 `<pre lang="bash"><code>line1<br />line2</code></pre>`。经 `lark_mem.py write-section` / `batch` 写入时直接写多行 `<pre lang="bash">...</pre>` 即可自动归一；直接调原生 `docs +update` 时需显式包裹 `<code>` 并用 `<br />` 换行。
+- **禁止表外追加**：含索引表或状态表的页面，新增或变更直接修改表格内部；日常同主题更新直接重写合并章节。
 - **列表无 block ID**：替换范围两端均为具体 ID 时中间不能夹 `<ol>`/`<ul>`，需分段替换或以 `0`/`-1` 为端。
-- **原生资源保护**：`write-section` 检查目标章节，`upsert-table-row` 因需重建表格而检查整张目标表。遇到非 Mermaid 原生画板、附件、电子表格、Base 引用、HTML 或同步块时，按块 ID 修改相邻文字或按对象 ID 更新内容。不要用强制覆盖跳过保护。数据图、嵌入与交互见 [图表绘制与交互表达](visualization.md)。
-- **回读、分级门禁与刷新**：写入后检查 `warnings` 与 `[lint-warn]` 提示，用 `--detail full` 核对样式；局部 `docs +update` 写回后执行 `mirror.py pull --doc DOC` 与 `mirror.py lint --doc DOC` 确认无 L0 结构损坏。
+- **原生资源与媒体守恒**：`<sheet>`、`<bitable>`、`<base_ref>`、`<html5-block>`、`<synced_block>`/`<synced_reference>` 及非 Mermaid 原生 `<whiteboard>` 严格受保护，需避开并按 block ID 局部编辑；`<img>` 与 `<source>` 按 `Counter` 多重集检查守恒，只要草稿完整保留既有标签即可自由修改周围正文。数据图、嵌入与交互见 [图表绘制与交互表达](visualization.md)。
+- **回读、分级门禁与刷新**：写入后检查 `warnings` 与 `[lint-warn]`，局部 `docs +update` 后执行 `lark_mem.py pull --doc DOC` 与 `lark_mem.py lint --doc DOC`。
 
 ## 关系图：Mermaid 优先与画板适配
 
 ### 1. 默认通道：Mermaid 画板（优先选用）
 
-流程图、状态机、调用时序、模块依赖和简明架构图统一使用 `<whiteboard type="mermaid">`，原生使用主题色并自动适配浅/深色模式，`mirror.py` 导出时自动还原为 ` ```mermaid ` 源码。
+流程图、状态机、调用时序、模块依赖和简明架构图统一使用 `<whiteboard type="mermaid">`，`lark_mem.py` 导出时自动还原为 ` ```mermaid ` 源码。
 
-- **简单图与多箭头图统一写法**：使用 `mirror.py write-section` 时，可直接在 XML 中写未转义或已转义的 `<whiteboard type="mermaid">...</whiteboard>`，脚本会自动抽离为临时 `.mmd` 文件并转为 `path="@./_mmd_N.mmd"` 提交；若直接调用原生 `docs +update`，则手动将 Mermaid 源码写入临时工作目录的 `diagram.mmd` 并在 XML 中写 `<whiteboard type="mermaid" path="@./diagram.mmd"></whiteboard>`。
+- **自动抽离与深色模式 `subgraph` 着色**：经 `lark_mem.py write-section` 提交时，内联 `<whiteboard type="mermaid">...</whiteboard>` 自动抽离为 `@./_mmd_N.mmd`，同时扫描所有带显式 ID 且未设 `style`/`class`/`:::` 的 `subgraph <ID>` 声明，循环追加中明度双主题样式（`#6B81A6`、`#5A896E`、`#8677AD`、`#7A828E`），避免深色模式下白字融入默认浅底不可见。直接调用原生 `docs +update` 时需手动写入 `.mmd` 并传 `path="@./diagram.mmd"`。
 - **更新已有画板**：`whiteboard +update --whiteboard-token TOKEN --input_format mermaid --source @./diagram.mmd --overwrite`。
-- **注意**：将本地 Markdown 中的 ` ```mermaid ` 写回飞书时，必须转为 `<whiteboard type="mermaid">`，不要写成普通代码块 `<pre lang="mermaid">`。
+- **注意**：将本地 Markdown 中的 ` ```mermaid ` 写回飞书时转为 `<whiteboard type="mermaid">`，不写 `<pre lang="mermaid">`。
 
 ### 2. 专业通道：DSL / SVG 原生画板（按需选用）
 
-仅在需要水平多轨 Timeline、精确内存布局或复杂出版级架构总览图时使用。为保证深浅色模式可读，遵循以下适配流程：
+仅在需要水平多轨 Timeline、精确内存布局或复杂出版级架构总览图时使用。为保证深浅色模式可读，遵循以下流程：
 
 1. 不画背景矩形；节点用中饱和色（蓝 `#5178C6`、绿 `#509863`、紫 `#8569CB`、红 `#D25D5A`）作边框和半透明填充（`opacity` 0.12–0.20）；不设置 `textColor`。
 2. `npx -y @larksuite/whiteboard-cli@^0.2.13 -i diagram.json -o diagram.png --check` 校验溢出与重叠。
 3. `--to openapi --format json` 转换后，将所有含 `text_color_type` 的对象改为 `text_color_type: 0`、`theme_text_color_code: -1`。
-4. `mirror.py raw --cwd /tmp -- whiteboard +update --whiteboard-token TOKEN --input_format raw --source @./diagram.openapi.json --overwrite --idempotent-token ID` 写入，再用 `mirror.py raw -- whiteboard +export --whiteboard-token TOKEN --output-type preview --output /tmp/wb.png` 配合 `sips -Z 760 /tmp/wb.png` 与 `view_image` 检查渲染结果（严禁用 CUA 浏览器 `getState()` 抓飞书网页全量无障碍树）。
+4. `lark_mem.py raw --cwd /tmp -- whiteboard +update --whiteboard-token TOKEN --input_format raw --source @./diagram.openapi.json --overwrite --idempotent-token ID` 写入，先运行 `python3 scripts/wb_check.py --token TOKEN` 完成零视觉 Token 悬空连线与浅/深双主题 WCAG 对比度门禁校验；新建复杂原生画板在 `wb_check.py` 全绿后最多看 1 张终态 `whiteboard +export --output-type preview` + `sips -Z 760` 预览图确认视觉语义，后续非布局的文案或色值微调只要 `wb_check.py` 复检全绿即禁止重复截图。
+
+### 3. 零视觉 Token 画板批量巡检（`scripts/wb_check.py`）
+
+离线校验本地 `raw` JSON（`python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json`）、并发验收指定画板（`--token WB1 WB2`），或按页面/全库自动提取并去重画板体检（`--doc 页面` / `--all-wiki`，支持 `--json` 与 `--strict`）。脚本还原 `section` 相对坐标偏移与浅/深双主题 Alpha 合成底色，检出悬空连线、不透明浅底配自适应白字（如 Mermaid 默认 `#ffffde` `subgraph` 在 Dark 下 `< 3.0`）以及 SVG 内嵌无底框深色 `<text>`；子 Agent 已返回当前 `PASS` 回执时主控直接采信，不重复截图复审。
 
 ## 文字颜色与回滚
 

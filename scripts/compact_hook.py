@@ -7,13 +7,21 @@ import json
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
+
+def default_state_dir(env=None):
+    source = os.environ if env is None else env
+    if source.get("FEISHU_MEMORY_STATE_DIR"):
+        return Path(source["FEISHU_MEMORY_STATE_DIR"]).expanduser()
+    if source.get("XDG_STATE_HOME"):
+        return Path(source["XDG_STATE_HOME"]).expanduser() / "feishu-memory/sessions"
+    return Path.home() / ".local/state/feishu-memory/sessions"
+
+
 CONFIG = Path(os.environ.get("FEISHU_MEMORY_CONFIG", Path.home() / ".config/feishu-memory/config.json"))
-STATE_DIR = Path(os.environ.get("FEISHU_MEMORY_STATE_DIR", Path(tempfile.gettempdir()) / "feishu-memory-sessions"))
-MAX_SCAN_BYTES = 2 * 1024 * 1024
+STATE_DIR = default_state_dir()
 HOST_INJECT_RE = re.compile(r"<(environment_context|INSTRUCTIONS)>[\s\S]*?</\1>", re.IGNORECASE)
 ACTIVATION_RE = re.compile(
     r"(?P<disable>(?:停用|关闭|禁用|退出|不再使用|disable|deactivate|stop\s+using)\s*(?:\$|/|@)?feishu-memory(?![A-Za-z0-9_/-]))"
@@ -119,6 +127,7 @@ def _text_values(value):
 
 
 def scan_transcript(transcript_path, state):
+    """Stream complete JSONL lines from the saved byte offset without truncating multi-MiB logs."""
     if not transcript_path:
         return None
     path = Path(transcript_path).expanduser()
@@ -127,51 +136,47 @@ def scan_transcript(transcript_path, state):
     was_active = state["active"]
     size = path.stat().st_size
     offset = 0 if size < state["offset"] else state["offset"]
-    start = max(offset, size - MAX_SCAN_BYTES)
-    with path.open("rb") as fh:
-        fh.seek(start)
-        if start > offset:
-            fh.readline()
-        start_pos = fh.tell()
-        raw_chunk = fh.read()
-
-    end = raw_chunk.rfind(b"\n")
-    if end < 0:
-        state["offset"] = start_pos
-        return None
-    raw_chunk = raw_chunk[: end + 1]
-    new_offset = start_pos + end + 1
+    new_offset = offset
 
     latest_cp = None
     latest_cp_step = -1
-    for raw_line in raw_chunk.splitlines():
-        state["step"] += 1
-        try:
-            record = json.loads(raw_line)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if not isinstance(record, dict):
-            continue
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        while True:
+            raw_line = fh.readline()
+            if not raw_line or not raw_line.endswith(b"\n"):
+                break
+            new_offset += len(raw_line)
+            state["step"] += 1
+            lower = raw_line.lower()
+            if b"feishu-memory" not in lower and b"checkpoint" not in lower:
+                continue
+            try:
+                record = json.loads(raw_line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(record, dict):
+                continue
 
-        for active in _activation_changes(record):
-            if active:
-                if not state["active"]:
-                    state["active"] = True
-                    state["active_step"] = state["step"]
-            else:
-                state["active"] = False
-                state["precompact_ready"] = False
-                state["docs"] = {}
-                was_active = False
-        if state["active"]:
-            for text in _text_values(record):
-                for space, doc_rel in CACHE_DOC_RE.findall(text):
-                    if not state["space"] or (Path.home() / ".cache/feishu-memory" / space).is_dir():
-                        state["space"] = space
-                    state["docs"][unquote(doc_rel)] = state["step"]
-        if record.get("type") == "CHECKPOINT":
-            latest_cp = str(record.get("step_index") or state["step"])
-            latest_cp_step = state["step"]
+            for active in _activation_changes(record):
+                if active:
+                    if not state["active"]:
+                        state["active"] = True
+                        state["active_step"] = state["step"]
+                else:
+                    state["active"] = False
+                    state["precompact_ready"] = False
+                    state["docs"] = {}
+                    was_active = False
+            if state["active"]:
+                for text in _text_values(record):
+                    for space, doc_rel in CACHE_DOC_RE.findall(text):
+                        if not state["space"] or (Path.home() / ".cache/feishu-memory" / space).is_dir():
+                            state["space"] = space
+                        state["docs"][unquote(doc_rel)] = state["step"]
+            if record.get("type") == "CHECKPOINT":
+                latest_cp = str(record.get("step_index") or state["step"])
+                latest_cp_step = state["step"]
 
     state["offset"] = new_offset
     if not state["active"] or not latest_cp:
@@ -206,7 +211,7 @@ def build_prompt(state):
     lines.append(
         "请结合压缩摘要中的当前任务（Next Steps），按需重新读取《核心协作准则 · 摘要.md》"
         "及当前阶段仍需遵循的 1–3 篇飞书文档（已结束阶段的旧规范无需重读）；"
-        "若用户在长会话期间更新过飞书内容，可先运行 mirror.py sync。"
+        "若用户在长会话期间更新过飞书内容，可先运行 lark_mem.py sync。"
     )
     return "\n".join(lines)
 

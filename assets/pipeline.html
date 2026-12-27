@@ -9,7 +9,7 @@
 <title>双缓冲能隐藏多少搬运时间？</title>
 <style>
 * { box-sizing:border-box; }
-:root { color-scheme:light dark; --bg:#f6faf8; --panel:#fff; --ink:#173630; --sub:#4e6b64; --line:#d1e2dc; --track:#e5efeb; --copy:#328d80; --compute:#345b9c; --accent:#075d55; --cursor:#df6a38; --soft:#e2f1eb; }
+:root { color-scheme:light dark; --bg:#f6faf8; --panel:#fff; --ink:#173630; --sub:#4e6b64; --line:#d1e2dc; --track:#e5efeb; --copy:#196e62; --compute:#345b9c; --accent:#075d55; --cursor:#df6a38; --soft:#e2f1eb; }
 @media(prefers-color-scheme:dark) { :root { --bg:#132b27; --panel:#1c3731; --ink:#e8f4ef; --sub:#afc9bf; --line:#3a5850; --track:#2b463e; --copy:#60c8ad; --compute:#91adf1; --accent:#a0e6d4; --cursor:#ffae7a; --soft:#29483f; } }
 body { margin:0; background:transparent; color:var(--ink); font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
 main { padding:24px clamp(15px,3.5vw,30px); border:1px solid var(--line); border-radius:14px; background:var(--bg); }
@@ -32,8 +32,8 @@ input[type=range] { width:100%; margin:10px 0 0; accent-color:var(--copy); curso
 .scheme-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:8px; font-size:13px; } .scheme-head strong { font-size:14px; } .scheme-head span { color:var(--sub); font-size:11px; }
 .lanes { display:grid; gap:7px; } .lane { align-items:center; } .lane-label { color:var(--sub); font-size:11px; white-space:nowrap; }
 .track { height:26px; position:relative; border-radius:5px; background:var(--track); }
-.bar { position:absolute; top:0; height:100%; min-width:0; overflow:hidden; border-radius:4px; border:1px solid var(--panel); background:var(--copy); color:#fff; font-size:11px; font-weight:700; line-height:24px; text-align:center; text-overflow:clip; white-space:nowrap; }
-.bar.compute { background:var(--compute); } .bar.active { outline:2px solid var(--ink); outline-offset:-2px; z-index:2; } .bar.done { opacity:.58; }
+.bar { position:absolute; top:0; height:100%; min-width:0; overflow:hidden; border-radius:4px; border:1px solid var(--panel); background:var(--copy); color:var(--bg); font-size:11px; font-weight:700; line-height:24px; text-align:center; text-overflow:clip; white-space:nowrap; }
+.bar.compute { background:var(--compute); } .bar.active { outline:2px solid var(--ink); outline-offset:-2px; z-index:2; } .bar.done { opacity:.76; }
 .cursor-line { position:absolute; top:-3px; bottom:-3px; left:var(--position); width:2px; background:var(--cursor); z-index:3; pointer-events:none; transform:translateX(-1px); }
 .transport { margin-top:18px; } .transport-top { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; align-items:center; } .buttons { display:flex; gap:6px; flex-wrap:wrap; }
 button { border:1px solid var(--line); border-radius:7px; background:var(--panel); color:var(--ink); padding:8px 11px; cursor:pointer; font:inherit; font-size:12px; font-weight:700; } button:hover { border-color:var(--copy); } button.primary { background:var(--accent); border-color:var(--accent); color:var(--bg); min-width:72px; } button:disabled { opacity:.45; cursor:default; }
