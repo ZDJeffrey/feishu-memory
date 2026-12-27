@@ -32,13 +32,15 @@ class WhiteboardCheckTests(unittest.TestCase):
             ]
         }
         report = wb_check.analyze_whiteboard(payload, label="mermaid_bad")
-        self.assertEqual(report["status"], "FAIL")
-        self.assertEqual(len(report["failures"]), 1)
-        fail = report["failures"][0]
-        self.assertEqual(fail["node_id"], "sg_1")
-        self.assertEqual(fail["reason"], "opaque_light_fill_with_adaptive_text")
-        self.assertLess(fail["dark_cr"], 1.2)
-        self.assertGreater(fail["light_cr"], 10.0)
+        self.assertEqual(report["status"], "WARN")
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(len(report["warnings"]), 1)
+        warn = report["warnings"][0]
+        self.assertEqual(warn["node_id"], "sg_1")
+        self.assertEqual(warn["severity"], "high")
+        self.assertEqual(warn["reason"], "opaque_light_fill_with_adaptive_text")
+        self.assertLess(warn["dark_cr"], 1.2)
+        self.assertGreater(warn["light_cr"], 10.0)
 
     def test_mid_luminance_subgraph_passes_for_large_title_and_warns_for_small_text(self):
         large_title = {
@@ -152,10 +154,12 @@ class WhiteboardCheckTests(unittest.TestCase):
             ]
         }
         report = wb_check.analyze_whiteboard(payload, label="section_group")
-        self.assertEqual(report["status"], "FAIL")
-        self.assertEqual(len(report["failures"]), 1)
-        self.assertEqual(report["failures"][0]["node_id"], "txt_in_sec")
-        self.assertEqual(report["failures"][0]["reason"], "opaque_light_fill_with_adaptive_text")
+        self.assertEqual(report["status"], "WARN")
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(len(report["warnings"]), 1)
+        self.assertEqual(report["warnings"][0]["node_id"], "txt_in_sec")
+        self.assertEqual(report["warnings"][0]["severity"], "high")
+        self.assertEqual(report["warnings"][0]["reason"], "opaque_light_fill_with_adaptive_text")
 
     def test_svg_embedded_dark_text_and_dangling_connector(self):
         bad_svg_and_conn = {
@@ -186,9 +190,11 @@ class WhiteboardCheckTests(unittest.TestCase):
         }
         report = wb_check.analyze_whiteboard(bad_svg_and_conn, label="svg_and_conn")
         self.assertEqual(report["status"], "FAIL")
-        reasons = {f["reason"] for f in report["failures"]}
-        self.assertIn("svg_dark_text_on_dark_canvas", reasons)
-        self.assertIn("dangling_connector", reasons)
+        fail_reasons = {f["reason"] for f in report["failures"]}
+        warn_reasons = {w["reason"] for w in report["warnings"]}
+        self.assertIn("dangling_connector", fail_reasons)
+        self.assertIn("svg_dark_text_on_dark_canvas", warn_reasons)
+        self.assertEqual(report["warnings"][0]["severity"], "high")
 
         # Adding a light backing rect inside SVG + valid connector target resolves both failures.
         good_svg_and_conn = {
@@ -273,6 +279,56 @@ class WhiteboardCheckTests(unittest.TestCase):
             self.assertEqual(p1.returncode, 1)
             self.assertIn("WARN", p1.stdout)
 
+            # High-priority contrast (<3.0) warns with exit 0 by default and exits 1 with --strict.
+            low_cr_file = Path(tmp) / "low_cr.json"
+            low_cr_file.write_text(
+                json.dumps(
+                    {
+                        "nodes": [
+                            {
+                                "id": "sg_low",
+                                "type": "composite_shape",
+                                "x": 0,
+                                "y": 0,
+                                "width": 200,
+                                "height": 80,
+                                "style": {"fill_color": "#ffffde", "fill_color_type": 1, "fill_opacity": 100},
+                                "text": {"text": "Low Dark CR", "text_color_type": 0, "font_size": 16},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p_low0 = subprocess.run(
+                [sys.executable, str(script), "--raw-file", str(low_cr_file)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(p_low0.returncode, 0, p_low0.stderr)
+            self.assertIn("[WARN:high] node=sg_low", p_low0.stdout)
+
+            p_low1 = subprocess.run(
+                [sys.executable, str(script), "--raw-file", str(low_cr_file), "--strict"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(p_low1.returncode, 1)
+
+            # Invalid JSON stays FAIL (L0) with exit code 1 even without --strict.
+            bad_json = Path(tmp) / "broken.json"
+            bad_json.write_text("{invalid json", encoding="utf-8")
+            p_bad = subprocess.run(
+                [sys.executable, str(script), "--raw-file", str(bad_json)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(p_bad.returncode, 1)
+            self.assertIn("invalid_json", p_bad.stdout)
+
     def test_online_doc_and_token_dedup_without_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -284,6 +340,7 @@ class WhiteboardCheckTests(unittest.TestCase):
             (mirror / "manifest.json").write_text(
                 json.dumps(
                     {
+                        "space_id": "sp1",
                         "gen": 1,
                         "nodes": {
                             "nt1": {"title": "架构", "path": "架构.md", "obj": "doc_1", "type": "docx", "modified": "1"}

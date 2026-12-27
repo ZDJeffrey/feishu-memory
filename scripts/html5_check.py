@@ -747,15 +747,16 @@ class _Block(HTMLParser):
                     self._resource("JS CSS", resource[1].strip("'\""), line)
 
 
-def check_html(source: str) -> list[str]:
-    """Return static violations for a UTF-8 HTML5 block."""
+def check_html(source: str) -> tuple[list[str], list[str]]:
+    """Return (L0_errors, L1_warnings) static diagnostics for a UTF-8 HTML5 block."""
     size = len(source.encode("utf-8"))
     if size >= MAX_BYTES:
-        return [f"size {size} bytes must be < {MAX_BYTES}"]
+        return [f"size {size} bytes must be < {MAX_BYTES}"], []
     block = _Block()
     block.feed(source)
     block.close()
     errors = block.errors
+    warnings: list[str] = []
     if block.shell != SHELL:
         errors.append(f"expected {' '.join(SHELL)}, found {' '.join(block.shell)}")
     if block.raw_tag:
@@ -765,13 +766,13 @@ def check_html(source: str) -> list[str]:
         if not value or not value.strip() or (expected and value != expected):
             errors.append(f"meta {name} requires {expected or 'nonempty content'}, got {value!r}")
     if not block.dark:
-        errors.append("missing CSS prefers-color-scheme: dark or color-mix()")
+        warnings.append("missing CSS prefers-color-scheme: dark or color-mix()")
     for match in HOST.finditer(source):
-        errors.append(f"host dependency {match[0]}")
+        warnings.append(f"host dependency {match[0]}")
     for name, line in block.references:
         if name not in block.ids:
             errors.append(f"line {line}: getElementById missing id {name!r}")
-    return errors
+    return errors, warnings
 
 
 def _find_chrome(explicit: Path | None) -> str:
@@ -989,7 +990,12 @@ def _harness_bytes(theme: str, *, need_grid: bool = False) -> bytes:
     return html.encode("utf-8")
 
 
-def build_receipt(data: bytes, reports: dict[str, dict], errors: list[str]) -> dict:
+def build_receipt(
+    data: bytes,
+    reports: dict[str, dict],
+    errors: list[str],
+    warnings: list[str] | None = None,
+) -> dict:
     """Build a quantitative SHA-256 verification receipt from browser check reports."""
     sha12 = hashlib.sha256(data).hexdigest()[:12]
     states = 0
@@ -1013,8 +1019,9 @@ def build_receipt(data: bytes, reports: dict[str, dict], errors: list[str]) -> d
             if isinstance(mc, (int, float)):
                 cur = min_contrast[theme]
                 min_contrast[theme] = round(float(mc), 2) if cur is None else round(min(cur, float(mc)), 2)
+    status = "FAIL" if errors else ("WARN" if warnings else "PASS")
     return {
-        "status": "PASS" if not errors else "FAIL",
+        "status": status,
         "sha256": sha12,
         "states": states,
         "overflow": overflow,
@@ -1044,8 +1051,8 @@ def check_browser(
     chrome: str,
     grid_out: Path | None = None,
     timeout: float = 30.0,
-) -> tuple[list[str], dict]:
-    """Render HTML in headless Chrome at 960px and 360px for light and dark themes."""
+) -> tuple[list[str], list[str], dict]:
+    """Render HTML in headless Chrome at 960px and 360px for light and dark themes, returning (errors, warnings, reports)."""
     target_bytes = _inject_probe(source)
     need_grid = grid_out is not None
     reports: dict[str, dict] = {}
@@ -1128,6 +1135,7 @@ def check_browser(
                 run_results = [fut.result() for fut in futures]
 
             errors: list[str] = []
+            warnings: list[str] = []
             for theme, code, stderr in run_results:
                 if code != 0:
                     errors.append(f"browser[{theme}] exited {code}: {stderr[-300:]}")
@@ -1145,16 +1153,16 @@ def check_browser(
                         errors.append(f"browser[{theme}:{vp}] runtime_errors={info['runtime_errors']} ({detail})")
                     if info["scroll_width"] > info["client_width"] + 1:
                         offenders = ", ".join(info.get("offenders") or [])
-                        errors.append(
+                        warnings.append(
                             f"browser[{theme}:{vp}] horizontal overflow "
                             f"{info['scroll_width']}>{info['client_width']} ({offenders})"
                         )
                     if info["null_svg_viewboxes"] > 0:
-                        errors.append(f"browser[{theme}:{vp}] null_svg_viewboxes={info['null_svg_viewboxes']}")
+                        warnings.append(f"browser[{theme}:{vp}] null_svg_viewboxes={info['null_svg_viewboxes']}")
                     for field in ("svg_out_of_bounds", "svg_text_overlaps", "clipped_elements", "contrast_failures"):
                         items = info.get(field) or []
                         if items:
-                            errors.append(f"browser[{theme}:{vp}] {field}: {'; '.join(items)}")
+                            warnings.append(f"browser[{theme}:{vp}] {field}: {'; '.join(items)}")
 
             if grid_out is not None:
                 top_png = tmp_dir / "light.png"
@@ -1183,7 +1191,7 @@ def check_browser(
         server.server_close()
         thread.join(timeout=2.0)
 
-    return errors, reports
+    return errors, warnings, reports
 
 
 def _resolve_grid_out(grid_out: Path | None, path: Path, total: int) -> Path | None:
@@ -1195,29 +1203,30 @@ def _resolve_grid_out(grid_out: Path | None, path: Path, total: int) -> Path | N
     return grid_out.with_name(f"{grid_out.stem}_{path.stem}{suffix}")
 
 
-def main() -> int:
-    """Report violations per file and exit with status 1 if any block failed."""
+def main(argv: list[str] | None = None) -> int:
+    """Report L0 errors and L1 warnings per file; exit 1 on errors (or warnings under --strict)."""
     parser = argparse.ArgumentParser(
         prog="html5_check.py",
-        description="校验飞书自包含 HTML5 交互块：默认纯静态离线门禁，可选 --browser 执行无头 Chrome 深度四态验收。",
+        description="校验飞书自包含 HTML5 交互块：L0 确定性损坏阻断 + L1 视觉/主题启发式告警，可选 --browser 验收。",
         epilog="""\
-输入与副作用边界：
-  - 默认模式纯只读、零网络、不执行脚本：检查 HTML5 骨架、3 项必选 meta、零外链/网络 API、暗色主题、JSON 转义、getElementById 与 <1 MB 上限。
-  - --browser 模式启动本地 127.0.0.1 临时服务并调用无头 Chrome，在 960px/360px 浅暗四态等待字体就绪并自动遍历 <=8 个离散交互态，断言零报错、零横向溢出、零静默裁切、零 SVG 文本越框/碰撞及双主题 WCAG 对比度达标，通过后输出 SHA-256 定量回执。
-  - --grid-out 需配合 --browser，输出单张 <=1280px 的 2x2 四宫格验收 PNG（多文件时自动按文件名后缀区分）。
-  - --json 输出结构化结果数组（path/bytes/errors，含 --browser 指标与 receipt 回执）。
-退出码：0 全部文件通过 | 1 任一文件违规或浏览器验收失败 | 2 参数错误
+输入与门禁分级：
+  - L0 硬拦截（errors，默认退出码 1）：HTML 骨架缺失、必选 meta 缺失、外链/网络 API、</script 注入、>1MB、getElementById 断链、浏览器运行时 JS 异常或报告缺失。
+  - L1 软告警（warnings，默认退出码 0，--strict 退出码 1）：缺 prefers-color-scheme/color-mix、宿主正则推测、浏览器实测溢出/裁切/SVG 越框重叠/对比度告警。
+  - --grid-out 需配合 --browser，输出单张 <=1280px 的 2x2 四宫格验收 PNG（多文件按文件名后缀区分）。
+  - --json 输出结构化结果数组（path/bytes/errors/warnings，含 --browser 指标与 receipt 回执）。
+退出码：0 无 L0 错误（且非 --strict 或无 L1 告警） | 1 存在 L0 错误（或 --strict 下存在 L1 告警） | 2 参数错误
 示例：
   python3 scripts/html5_check.py assets/*.html
-  python3 scripts/html5_check.py --browser /tmp/widget.html --grid-out /tmp/widget_grid.png""",
+  python3 scripts/html5_check.py --browser --strict /tmp/widget.html --grid-out /tmp/widget_grid.png""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("paths", nargs="+", type=Path, help="待检查的一个或多个本地 HTML5 文件路径。")
     parser.add_argument("--json", action="store_true", help="以 JSON 数组输出检查结果。")
     parser.add_argument("--browser", action="store_true", help="启动无头 Chrome 验收 960px/360px 浅暗四态与交互态。")
+    parser.add_argument("--strict", action="store_true", help="将 L1 启发式告警一并视为失败（退出码 1）。")
     parser.add_argument("--grid-out", type=Path, help="输出 2x2 四宫格验收图 PNG 路径（需配合 --browser）。")
     parser.add_argument("--chrome", type=Path, help="显式指定 Chrome/Chromium 可执行文件路径。")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.grid_out and not args.browser:
         parser.error("--grid-out requires --browser")
     chrome = _find_chrome(args.chrome) if args.browser else ""
@@ -1226,31 +1235,38 @@ def main() -> int:
         data = path.read_bytes()
         browser_report: dict | None = None
         receipt: dict | None = None
+        warnings: list[str] = []
         try:
             source = data.decode("utf-8")
-            errors = check_html(source)
+            errors, warnings = check_html(source)
         except UnicodeDecodeError as error:
             source = None
             errors = [f"invalid UTF-8: {error}"]
         if args.browser and source is not None and not errors:
             target_grid = _resolve_grid_out(args.grid_out, path, len(args.paths))
-            b_errors, browser_report = check_browser(source, chrome=chrome, grid_out=target_grid)
+            b_errors, b_warnings, browser_report = check_browser(source, chrome=chrome, grid_out=target_grid)
             errors.extend(b_errors)
-            receipt = build_receipt(data, browser_report, errors)
-        item = {"path": str(path), "bytes": len(data), "errors": errors}
+            warnings.extend(b_warnings)
+            receipt = build_receipt(data, browser_report, errors, warnings)
+        item = {"path": str(path), "bytes": len(data), "errors": errors, "warnings": warnings}
         if browser_report is not None:
             item["browser"] = browser_report
         if receipt is not None:
             item["receipt"] = receipt
         results.append(item)
         if not args.json:
+            status = "FAIL" if errors else ("WARN" if warnings else "OK")
             suffix = f" {format_receipt(receipt)}" if receipt is not None and not errors else ""
-            print(f"{'FAIL' if errors else 'OK'} {path} ({len(data)} bytes){suffix}")
+            print(f"{status} {path} ({len(data)} bytes){suffix}")
             for error in errors:
-                print(f"  {error}")
+                print(f"  [L0-error] {error}")
+            for warning in warnings:
+                print(f"  [L1-warn] {warning}")
     if args.json:
         print(json.dumps(results, ensure_ascii=False))
-    return int(any(item["errors"] for item in results))
+    has_fail = any(item["errors"] for item in results)
+    has_warn = any(item["warnings"] for item in results)
+    return 1 if (has_fail or (args.strict and has_warn)) else 0
 
 
 if __name__ == "__main__":

@@ -2,11 +2,12 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from feishu_memory import audit, batch, contracts, documents, sessions, storage, wiki
 from feishu_memory.cache import WikiCache
-from feishu_memory.client import Cli, run_raw
+from feishu_memory.client import Cli, run_raw, self_update
 
 
 def _add_subparser(sub, name):
@@ -31,7 +32,13 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
     sync_p = _add_subparser(sub, "sync")
-    sync_p.add_argument("--check-update", action="store_true", help="显式执行 git pull --ff-only 与立即 CLI 版本检查。")
+    sync_p.add_argument(
+        "--check-update",
+        action="store_true",
+        help="立即检查并提示 lark-cli 可用新版（不执行仓库 git pull；更新仓库请用 self-update）。",
+    )
+
+    _add_subparser(sub, "self-update")
 
     _add_subparser(sub, "status")
 
@@ -129,12 +136,18 @@ def build_parser():
 
 def main(argv=None):
     """Parse CLI arguments and dispatch lazily to feishu_memory modules."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     # Zero-config, offline fast paths.
     if args.command == "schema":
         print(contracts.render_schema(args.topic, as_json=args.json))
+        return 0
+    if args.command == "self-update":
+        if not raw_argv or raw_argv[0] != "self-update":
+            parser.error("self-update 禁止前置全局参数，请直接运行：python3 scripts/lark_mem.py self-update")
+        self_update()
         return 0
     if args.command == "archive-session" and args.dry_run:
         _, _, meta = sessions.render_session_local(

@@ -97,7 +97,7 @@ XML_CONTRACT = {
             "dropped <img>/<source> tokens (Counter multiset check), >750 logical lines (monotonic non-regression), "
             "bloated table cell (>380 index / >650 tech chars or >8 index links; monotonic non-regression)."
         ),
-        "L1_soft": "disclaimers, text walls (>260 chars or 4x>110 chars without <b>), short heading fragments, >420 lines.",
+        "L1_soft": "disclaimers, text walls (4+ consecutive >110-char paragraphs without <b>), short heading fragments, >420 lines.",
     },
 }
 
@@ -129,6 +129,7 @@ COMMAND_GROUPS = (
             ("schema", "离线输出 batch JSON 与 DocxXML 紧凑契约（支持 --json）"),
             ("archive-session", "跨平台提取并脱敏会话，上传至云盘 Agent Sessions"),
             ("list-sessions", "列出云盘 Agent Sessions 已归档会话"),
+            ("self-update", "显式执行当前仓库 git pull --ff-only 自更新"),
         ),
     ),
 )
@@ -138,8 +139,8 @@ COMMANDS = {
         "summary": "同步飞书 Wiki 目录树元数据，仅更新有变化的核心规范页并重写 TREE.md。",
         "epilog": """\
 行为契约：
-  - 默认执行全树元数据扫描与核心页更新，输出被动 lark-cli 版本提示（不执行 git pull）。
-  - 仅显式传 --check-update 时执行 git pull --ff-only 与立即版本提示。
+  - 默认执行全树元数据扫描与核心页更新，输出被动 lark-cli 版本提示（不执行仓库 git pull）。
+  - --check-update 立即检查并提示 lark-cli 可用新版；若需更新 feishu-memory 仓库请显式运行 self-update。
   - 若 ~/.codex/rules/feishu-memory.rules 存在但未放行 lark_mem.py，输出一行升级提示。
   - 本地缓存位置：~/.cache/feishu-memory/<space_id>/docs/（可用 --mirror 覆盖）。
 输出：单行同步汇总（总页数、核心更新数、移除数、待刷新数与 TREE.md 路径）。
@@ -149,6 +150,23 @@ COMMANDS = {
 示例：
   python3 scripts/lark_mem.py sync
   python3 scripts/lark_mem.py sync --check-update""",
+    },
+    "self-update": {
+        "summary": "显式执行当前 feishu-memory Git 仓库的 fast-forward 自更新（git pull --ff-only）。",
+        "epilog": """\
+行为契约：
+  - 独立于 sync 的显式写仓库命令，须作为首参数直接运行（禁止前置全局参数），无需 config.json 或远端飞书认证，不被 Codex 免审规则静默放行。
+  - 仅在当前目录为干净的 Git 仓库时执行 git pull --ff-only；工作区存在未提交改动时拒绝更新并报错退出。
+  - 若目标目录不是 Git 仓库（例如通过 install.py --copy 独立复制安装），立即报错退出且不修改文件。
+  - 更新完成后打印旧/新短提交哈希；若 SKILL.md 或 references/*.md 有变更请重新读取。
+输出格式：
+  - 存在新提交时输出 `[版本同步] feishu-memory 已更新 (<old> -> <new>)；若 SKILL.md 变更请重读。`
+  - 无更新时输出 `feishu-memory 已是最新 (<head>)`。
+"""
+        + EXIT_CODES_LINE
+        + """
+示例：
+  python3 scripts/lark_mem.py self-update""",
     },
     "status": {
         "summary": "对比远端 Wiki 变更，列出 new / changed / moved / removed 列表而不拉取正文。",
@@ -216,7 +234,7 @@ COMMANDS = {
 行为契约：
   - 只读远端 docs +fetch --detail with-ids，不修改远端或本地缓存。
   - 若远端 revision_id 与本地缓存不一致，打印提醒建议先 pull。
-  - 优先匹配标题章节并输出分段 range/block；未命中标题时回退输出前 10 个包含文本的叶子块。
+  - 优先精确匹配标题章节（无精确命中再回退子串匹配）并输出分段 range/block；未命中标题时回退输出前 10 个包含文本的叶子块。
 """
         + EXIT_CODES_LINE
         + """
@@ -296,6 +314,7 @@ JSON 契约（顶层为数组或 {"ops": [...]}，字段名与类型严格校验
         "epilog": """\
 行为契约：
   - 使用公开 lark-cli 入口（可用 FEISHU_LARK_CLI 覆盖），非 auth/config/version/help 自动补 --as user。
+  - 内置极小高危黑名单：仅拦截物理删除（含 --delete-remote 与 api DELETE）及修改分享/成员/对外权限（含非 GET 写权限/成员 API），日常写操作与只读查询全部放行。
   - 传 --out 时将完整响应原子写入目标路径并仅打印单行字节/状态/revision 摘要，替代 Shell 重定向。
   - 透传参数前建议加 -- 分隔符，防止子命令参数被主解析器误吞。
 """

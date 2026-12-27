@@ -11,6 +11,7 @@ from pathlib import Path
 HOOK_NAME = "feishu-memory-compact"
 HOOK_MARKER = "compact_hook.py"
 RULES_FILENAME = "feishu-memory.rules"
+MANAGED_MARKER = ".feishu-memory-managed"
 ALLOWED_SCRIPTS = ("lark_mem.py", "html5_check.py", "wb_check.py")
 INSTALL_DIRS = ("agents", "feishu_memory", "scripts", "references", "assets")
 
@@ -28,10 +29,16 @@ def atomic_write_json(path, data):
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", backup=True)
 
 
-def install_skill_dir(source, target, use_copy=False):
+def install_skill_dir(source, target, use_copy=False, force=False):
     target = target.expanduser()
     if target.exists() and target.resolve() == source.resolve():
         return target
+    if not target.is_symlink() and target.is_dir():
+        if not (target / MANAGED_MARKER).is_file() and not force:
+            sys.exit(
+                f"中止：目标路径 {target} 是已存在的非受管目录（缺少 {MANAGED_MARKER}），"
+                "拒绝覆盖或删除；如确认替换请显式传 --force。"
+            )
     target.parent.mkdir(parents=True, exist_ok=True)
     if not use_copy:
         try:
@@ -56,6 +63,7 @@ def install_skill_dir(source, target, use_copy=False):
             dirs_exist_ok=True,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.local.json"),
         )
+    atomic_write_text(target / MANAGED_MARKER, "managed by feishu-memory/scripts/install.py\n")
     return target
 
 
@@ -135,6 +143,16 @@ def render_codex_rules(source, codex_home):
     py_bins = list(dict.fromkeys(py_bins))
 
     lark_mem_src = str(source / "scripts/lark_mem.py")
+    lark_mem_paths = list(
+        dict.fromkeys(
+            [
+                lark_mem_src,
+                str(codex_home / "skills/feishu-memory/scripts/lark_mem.py"),
+                "scripts/lark_mem.py",
+                "./scripts/lark_mem.py",
+            ]
+        )
+    )
     script_paths = []
     for name in ALLOWED_SCRIPTS:
         script_paths.extend(
@@ -168,6 +186,14 @@ def render_codex_rules(source, codex_home):
             '        "python3 scripts/html5_check.py /tmp/block.html",',
             '        "python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json",',
             f"        {json.dumps(['python3', lark_mem_src, 'lint', '--all'])},",
+            "    ],",
+            ")",
+            "prefix_rule(",
+            f'    pattern=[{json.dumps(py_bins)}, {json.dumps(lark_mem_paths)}, "self-update"],',
+            '    decision="prompt",',
+            '    justification="Require confirmation before git self-update of feishu-memory repo",',
+            "    match=[",
+            '        "python3 scripts/lark_mem.py self-update",',
             "    ],",
             ")",
             "",
@@ -215,6 +241,7 @@ def main():
     parser.add_argument("--gemini-config", type=Path, help="Antigravity 配置根目录（默认 ~/.gemini/config）。")
     parser.add_argument("--claude-home", type=Path, help="Claude Code 配置目录（默认 ~/.claude）。")
     parser.add_argument("--copy", action="store_true", help="复制独立技能副本而非创建软链接。")
+    parser.add_argument("--force", action="store_true", help="强制覆盖缺少受管标记的已存在目标目录。")
     parser.add_argument("--no-hooks", action="store_true", help="跳过注册上下文压缩恢复 Hook。")
     parser.add_argument("--no-rules", action="store_true", help="跳过生成 Codex execpolicy 放行规则。")
     parser.add_argument("--uninstall-hooks", action="store_true", help="卸载受管压缩恢复 Hook 与 Codex 规则。")
@@ -265,11 +292,17 @@ def main():
 
     installed = {}
     if install_codex:
-        installed["codex"] = install_skill_dir(source, codex_home / "skills/feishu-memory", use_copy=args.copy)
+        installed["codex"] = install_skill_dir(
+            source, codex_home / "skills/feishu-memory", use_copy=args.copy, force=args.force
+        )
     if install_agy:
-        installed["agy"] = install_skill_dir(source, resolve_agy_skill_target(gemini_config), use_copy=args.copy)
+        installed["agy"] = install_skill_dir(
+            source, resolve_agy_skill_target(gemini_config), use_copy=args.copy, force=args.force
+        )
     if install_claude:
-        installed["claude"] = install_skill_dir(source, claude_home / "skills/feishu-memory", use_copy=args.copy)
+        installed["claude"] = install_skill_dir(
+            source, claude_home / "skills/feishu-memory", use_copy=args.copy, force=args.force
+        )
 
     for p in installed.values():
         mode = "symlink" if p.is_symlink() else "copy"

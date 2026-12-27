@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from feishu_memory import audit, documents, wiki
-from feishu_memory.client import run_raw
+from feishu_memory.client import check_raw_command, run_raw
 from feishu_memory.contracts import ContractError, validate_batch_spec
 
 
@@ -131,6 +131,8 @@ def execute_batch(cache, cli, spec_file, dry_run=False):
                     nxt = ops[end_idx]
                     if nxt["op"] != "upsert-table-row" or nxt.get("revision_id") is not None:
                         break
+                    if bool(nxt.get("force_latest", False)) != bool(force_latest):
+                        break
                     nxt_matches = wiki.find(cache.manifest["nodes"], wiki.doc_query(nxt["doc"]))
                     if len(nxt_matches) != 1 or nxt_matches[0][0] != token:
                         break
@@ -172,13 +174,16 @@ def execute_batch(cache, cli, spec_file, dry_run=False):
                         diff_lines=item.get("diff_lines", 40),
                         summary=item.get("summary", True),
                     )
-                    if ok and not only and not scopes:
+                    if not ok:
+                        sys.exit("中止：pull 刷新本地缓存失败（未取得缓存锁）。")
+                    if not only and not scopes:
                         dirty_tokens.clear()
                     statuses[idx] = "committed"
                 idx += 1
 
             elif op == "raw":
                 raw_args = item["args"]
+                check_raw_command(raw_args)
                 if dry_run:
                     out_suffix = f" -> {item['out']} (not written in dry-run)" if item.get("out") else ""
                     print(f"[planned] raw {' '.join(raw_args)}{out_suffix}")
@@ -218,8 +223,8 @@ def execute_batch(cache, cli, spec_file, dry_run=False):
                         audit.lint_xml_files(xml_files, page_hint=doc_hint, strict=item.get("strict", False))
                         statuses[idx] = "committed"
                 else:
-                    if not dry_run:
-                        flush_dirty()
+                    if not dry_run and not flush_dirty():
+                        sys.exit("中止：lint 前刷新脏页缓存失败（未取得缓存锁），拒绝基于陈旧缓存执行 lint。")
                     cache.lint(
                         only=[wiki.doc_query(d) for d in (item.get("docs") or ())],
                         scopes=item.get("scopes") or (),

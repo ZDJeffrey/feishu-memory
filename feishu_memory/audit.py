@@ -95,11 +95,6 @@ def _check_block_rules(block_items, prefix=""):
         run.clear()
 
     for idx, (is_heading, is_para, text, has_bold) in enumerate(block_items):
-        if is_para and len(text) > 260 and not has_bold:
-            soft_warnings.append(
-                f"{prefix}[anti_text_wall] 单段 {len(text)} 字超过 260 字且无粗体"
-                f"（段首：{text[:45]}…）— 请在段首直给结论并用 <b>…</b> 标出关键结论或核心指标"
-            )
         if is_para and len(text) > 110 and not has_bold:
             run.append(text)
         else:
@@ -508,14 +503,14 @@ def find_markdown_lint_issues(md_text, page_path=""):
 
     flush_para()
 
-    hard_errors = list(table_hard)
-    soft_warnings = _check_prose_rules("\n".join(prose_lines), page_path=page_path, prefix=prefix)
-    soft_warnings.extend(table_soft)
     block_hard, block_soft = _check_block_rules(top_blocks, prefix=prefix)
-    hard_errors.extend(block_hard)
-    soft_warnings.extend(block_soft)
-
     bloat_hard, bloat_soft = _check_page_bloat(logical_lines, page_path, 480, 850, "文档逻辑非空行数", prefix=prefix)
-    hard_errors.extend(bloat_hard)
+
+    hard_errors = list(block_hard)
+    soft_warnings = _check_prose_rules("\n".join(prose_lines), page_path=page_path, prefix=prefix)
+    soft_warnings.extend(table_hard)
+    soft_warnings.extend(table_soft)
+    soft_warnings.extend(block_soft)
+    soft_warnings.extend(bloat_hard)
     soft_warnings.extend(bloat_soft)
     return hard_errors, soft_warnings

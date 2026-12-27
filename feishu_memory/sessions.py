@@ -13,12 +13,30 @@ from feishu_memory.storage import atomic_write_text, get_config_path
 
 TZ_UTC8 = timezone(timedelta(hours=8))
 SECRET_PATTERNS = (
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"cli_[a-z0-9]{12,}"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(
-        r"(?i)(api[_-]?key|app[_-]?secret|secret|token|password|authorization)"
-        r"\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}['\"]?"
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED]"),
+    (
+        re.compile(
+            r'(?i)("(?:app[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|'
+            r"tenant[_-]?access[_-]?token|user[_-]?access[_-]?token|client[_-]?secret|"
+            r'password|authorization|token|secret)"\s*:\s*")((?:\\.|[^"\\\r\n])+)(")'
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
+    (re.compile(r"cli_[a-z0-9]{12,}"), "[REDACTED]"),
+    (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_-])(?:u|t)-(?=[A-Za-z0-9_]*\d)[A-Za-z0-9_]{16,}(?![A-Za-z0-9_-])"), "[REDACTED]"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{12,}"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)(?:app[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+            r"tenant[_-]?access[_-]?token|user[_-]?access[_-]?token|client[_-]?secret|"
+            r"secret|token|password|authorization)"
+            r"\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}['\"]?"
+        ),
+        "[REDACTED]",
     ),
 )
 AGY_NOISE_RE = re.compile(
@@ -36,9 +54,9 @@ SESSION_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})__([A-Za-z0-9_-]+)__(.+)\.md$
 
 
 def redact_secrets(text):
-    """Deterministically mask API keys, app secrets, bearer tokens, and auth credentials."""
-    for pattern in SECRET_PATTERNS:
-        text = pattern.sub("[REDACTED]", text)
+    """Deterministically mask API keys, app secrets, bearer tokens, private keys, and auth credentials."""
+    for pattern, repl in SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
     return text
 
 
@@ -420,13 +438,16 @@ def ensure_sessions_folder(cli, config, config_path=None, create=True):
     folder_token = (cfg.get("sessions") or {}).get("folder_token")
     if folder_token:
         return folder_token
-    root_list = cli("drive", "files", "list", "--params", json.dumps({"page_size": 100}))
-    match = next(
-        (f for f in root_list.get("files") or [] if f.get("name") == "Agent Sessions" and f.get("type") == "folder"),
-        None,
-    )
-    if match:
-        folder_token = match["token"]
+    root_files = list_folder_files(cli, folder_token=None)
+    matches = [f for f in root_files if f.get("name") == "Agent Sessions" and f.get("type") == "folder"]
+    if len(matches) > 1:
+        tokens = ", ".join(str(f.get("token")) for f in matches)
+        sys.exit(
+            f"中止：云盘根目录存在 {len(matches)} 个同名文件夹「Agent Sessions」（tokens: {tokens}），"
+            "请在 config.json 的 sessions.folder_token 中显式指定目标文件夹。"
+        )
+    if len(matches) == 1:
+        folder_token = matches[0]["token"]
     elif create:
         created = cli("drive", "+create-folder", "--name", "Agent Sessions")
         folder_token = created.get("token") or created["folder_token"]
@@ -438,17 +459,19 @@ def ensure_sessions_folder(cli, config, config_path=None, create=True):
     return folder_token
 
 
-def list_folder_files(cli, folder_token):
-    """List all files inside a Feishu Drive folder across pages."""
+def list_folder_files(cli, folder_token=None):
+    """List all files inside a Feishu Drive folder (or Drive root when folder_token is None) across pages."""
     files = []
     page_token = None
     while True:
-        params = {"folder_token": folder_token, "page_size": 200}
+        params = {"page_size": 200}
+        if folder_token:
+            params["folder_token"] = folder_token
         if page_token:
             params["page_token"] = page_token
         data = cli("drive", "files", "list", "--params", json.dumps(params))
         files.extend(data.get("files") or [])
-        page_token = data.get("next_page_token")
+        page_token = data.get("next_page_token") or data.get("page_token")
         if not data.get("has_more") or not page_token:
             return files
 
@@ -477,14 +500,12 @@ def archive_session(
         return meta
 
     folder_token = ensure_sessions_folder(cli, config, config_path=config_path, create=True)
-    existing = next(
-        (
-            f
-            for f in list_folder_files(cli, folder_token)
-            if (f.get("name") or "").endswith(f"__{meta['session_id']}.md")
-        ),
-        None,
-    )
+    target_suffix = f"__{meta['platform']}__{meta['session_id']}.md"
+    matches = [f for f in list_folder_files(cli, folder_token) if (f.get("name") or "").endswith(target_suffix)]
+    if len(matches) > 1:
+        detail = "\n".join(f"  - {f.get('name')} [{f.get('token')}]" for f in matches)
+        sys.exit(f"中止：云盘 Agent Sessions 存在 {len(matches)} 个匹配 {target_suffix} 的重复归档：\n{detail}")
+    existing = matches[0] if matches else None
     with tempfile.TemporaryDirectory(prefix="feishu-sess-") as td:
         tmp_file = Path(td) / filename
         tmp_file.write_text(content, encoding="utf-8")

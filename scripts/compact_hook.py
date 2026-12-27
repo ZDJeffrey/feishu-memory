@@ -66,6 +66,14 @@ def resolve_space(state):
     return sp or "<space_id>"
 
 
+def resolve_cache_root(state, env=None):
+    source = os.environ if env is None else env
+    mirror = (source.get("FEISHU_MEMORY_MIRROR") or "").strip()
+    if mirror:
+        return Path(mirror).expanduser()
+    return Path.home() / ".cache/feishu-memory" / resolve_space(state)
+
+
 def _is_skill_call(block):
     return (
         isinstance(block, dict)
@@ -140,6 +148,15 @@ def scan_transcript(transcript_path, state):
 
     latest_cp = None
     latest_cp_step = -1
+    mirror_env = os.environ.get("FEISHU_MEMORY_MIRROR", "").strip()
+    mirror_markers = []
+    mirror_doc_res = []
+    if mirror_env:
+        for raw_prefix in dict.fromkeys((mirror_env.rstrip("/"), str(Path(mirror_env).expanduser()).rstrip("/"))):
+            if raw_prefix:
+                mirror_markers.append(raw_prefix.lower().encode("utf-8"))
+                mirror_doc_res.append(re.compile(re.escape(raw_prefix) + r"/docs/([^\"'\\\r\n]+?\.md)"))
+
     with path.open("rb") as fh:
         fh.seek(offset)
         while True:
@@ -149,7 +166,11 @@ def scan_transcript(transcript_path, state):
             new_offset += len(raw_line)
             state["step"] += 1
             lower = raw_line.lower()
-            if b"feishu-memory" not in lower and b"checkpoint" not in lower:
+            if (
+                b"feishu-memory" not in lower
+                and b"checkpoint" not in lower
+                and not any(m in lower for m in mirror_markers)
+            ):
                 continue
             try:
                 record = json.loads(raw_line)
@@ -174,6 +195,9 @@ def scan_transcript(transcript_path, state):
                         if not state["space"] or (Path.home() / ".cache/feishu-memory" / space).is_dir():
                             state["space"] = space
                         state["docs"][unquote(doc_rel)] = state["step"]
+                    for mirror_re in mirror_doc_res:
+                        for doc_rel in mirror_re.findall(text):
+                            state["docs"][unquote(doc_rel)] = state["step"]
             if record.get("type") == "CHECKPOINT":
                 latest_cp = str(record.get("step_index") or state["step"])
                 latest_cp_step = state["step"]
@@ -190,8 +214,7 @@ def scan_transcript(transcript_path, state):
 
 
 def build_prompt(state):
-    space = resolve_space(state)
-    docs_root = Path.home() / ".cache/feishu-memory" / space / "docs"
+    docs_root = resolve_cache_root(state) / "docs"
     core_path = docs_root / CORE_REL
     cur_step = state["step"]
     recent = sorted(

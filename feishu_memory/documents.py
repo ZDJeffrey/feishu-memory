@@ -8,6 +8,29 @@ from pathlib import Path
 from feishu_memory import audit, docx_tx
 from feishu_memory.storage import atomic_write_text
 
+_SUBSTANTIVE_VOID_TAGS = frozenset({"img", "source", "hr"}) | docx_tx.NATIVE_RESOURCE_TAGS
+
+
+def _has_substantive_content(block):
+    if "".join(block.itertext()).strip():
+        return True
+    for el in block.iter():
+        if el.tag in _SUBSTANTIVE_VOID_TAGS:
+            return True
+        if el.tag == "whiteboard":
+            if el.get("type") != "mermaid" or el.get("path") or el.get("token"):
+                return True
+        elif el.tag == "table":
+            if len(el) > 0 or el.attrib:
+                return True
+        elif el.tag == "latex" and el.attrib:
+            return True
+    return False
+
+
+def _has_non_heading_substantive(blocks):
+    return any(not docx_tx.HEADING.match(b.tag) and _has_substantive_content(b) for b in blocks)
+
 
 def _extract_new_revision(res):
     if not isinstance(res, dict):
@@ -47,13 +70,16 @@ def locate(cli, token, entry, text, cached_rev=None):
         print(f"注意：远端 revision {doc['revision_id']} 与缓存 {cached_rev} 不同，建议运行 pull --doc {token}")
     blocks = list(ET.fromstring(f"<root>{doc['content']}</root>"))[1:]
     print(f"revision {doc['revision_id']}")
-    for i, block in enumerate(blocks):
-        level = docx_tx.HEADING.match(block.tag)
-        if level and text in "".join(block.itertext()):
-            end = docx_tx.find_section_end(blocks, i, int(level[1]))
-            print(f"section {block.tag} {''.join(block.itertext())[:40]}")
-            docx_tx.print_segments(blocks[i:end], end == len(blocks))
-            return {"revision_id": doc["revision_id"], "mode": "section", "blocks": end - i}
+    _, heading_matches, _ = docx_tx.match_headings(blocks, text)
+    if len(heading_matches) > 1:
+        docx_tx.find_heading_index(blocks, text)
+    if len(heading_matches) == 1:
+        i, block, heading_text = heading_matches[0]
+        level = int(docx_tx.HEADING.match(block.tag)[1])
+        end = docx_tx.find_section_end(blocks, i, level)
+        print(f"section {block.tag} {heading_text[:40]}")
+        docx_tx.print_segments(blocks[i:end], end == len(blocks))
+        return {"revision_id": doc["revision_id"], "mode": "section", "blocks": end - i}
     hits = [
         e
         for b in blocks
@@ -80,13 +106,17 @@ def dump_section(cli, entry, out_file, heading=None, dump_all=False, keep_ids=Fa
 
     if dump_all:
         target_blocks = root_children
+        meta_heading = None
     else:
         idx = docx_tx.find_heading_index(blocks, heading)
         end = docx_tx.find_section_end(blocks, idx, int(docx_tx.HEADING.match(blocks[idx].tag)[1]))
         target_blocks = blocks[idx:end]
+        meta_heading = "".join(blocks[idx].itertext()).strip()
 
     protected = docx_tx.find_protected_resources(target_blocks)
-    meta_line = docx_tx.build_draft_meta_comment(entry["obj"], rev, "all" if dump_all else "section")
+    meta_line = docx_tx.build_draft_meta_comment(
+        entry["obj"], rev, "all" if dump_all else "section", heading=meta_heading
+    )
     body_xml = docx_tx.format_draft_xml(target_blocks, keep_ids=keep_ids, wire_format=wire_format)
     xml_text = f"{meta_line}\n{body_xml}\n"
     line_count = xml_text.count("\n")
@@ -130,11 +160,30 @@ def write_section(
     """Atomically replace a section (or full doc) using rich DocxXML and return a structured receipt."""
     raw_input = Path(xml_file).read_text(encoding="utf-8")
     draft_meta = docx_tx.parse_draft_meta_comment(raw_input)
-    if expected_rev is None and not force_latest and draft_meta and draft_meta["obj"] == entry["obj"]:
-        expected_rev = draft_meta["rev"]
+    if draft_meta:
+        if draft_meta["obj"] != entry["obj"]:
+            sys.exit(
+                f"中止：草稿头标识文档 obj={draft_meta['obj']} 与目标文档 {entry['path']} (obj={entry['obj']}) 不一致，拒绝跨文档串写。"
+            )
+        meta_scope = draft_meta["scope"]
+        if replace_all and meta_scope != "all":
+            sys.exit(f"中止：草稿头作用域 scope={meta_scope} 与 --all 整篇替换不匹配，拒绝作用域错配写入。")
+        if not replace_all and meta_scope == "all":
+            sys.exit("中止：草稿头作用域 scope=all 与 --heading 单章节替换不匹配，拒绝作用域错配写入。")
+        if expected_rev is None and not force_latest:
+            expected_rev = draft_meta["rev"]
     # Validate original XML before stripping comments so ParseError reports exact draft line numbers.
     docx_tx.parse_xml_blocks(raw_input)
     wire_xml = docx_tx.normalize_pre_blocks(docx_tx.strip_xml_comments(raw_input))
+    payload_blocks = docx_tx.parse_xml_blocks(wire_xml)
+    payload_body = [b for b in payload_blocks if b.tag != "title"]
+    if not payload_blocks or not payload_body or not any(_has_substantive_content(b) for b in payload_body):
+        sys.exit("中止：写入载荷为空或不含实质内容块，拒绝清空文档或章节正文。")
+    if replace_all:
+        if payload_blocks[0].tag != "title" or not "".join(payload_blocks[0].itertext()).strip():
+            sys.exit("中止：--all 整篇替换必须以非空 <title>...</title> 开头。")
+        if not _has_non_heading_substantive(payload_body):
+            sys.exit("中止：--all 整篇替换除 <title> 外必须包含至少一个非标题实质正文块，拒绝清空文档正文。")
 
     doc = cli("docs", "+fetch", "--doc", entry["obj"], "--detail", "full")["document"]
     rev = doc["revision_id"]
@@ -146,11 +195,19 @@ def write_section(
         target_blocks = root_children
     else:
         idx = docx_tx.find_heading_index(blocks, heading)
+        resolved_heading = "".join(blocks[idx].itertext()).strip()
+        if draft_meta and "heading" in draft_meta:
+            meta_heading = draft_meta["heading"].strip()
+            if meta_heading != resolved_heading:
+                sys.exit(
+                    f"中止：草稿头绑定章节「{meta_heading}」与当前目标章节「{resolved_heading}」不一致，拒绝跨章节串写。"
+                )
         level = int(docx_tx.HEADING.match(blocks[idx].tag)[1])
         end = docx_tx.find_section_end(blocks, idx, level)
         target_blocks = blocks[idx:end]
+        if len(target_blocks) > 1 and not _has_non_heading_substantive(payload_body):
+            sys.exit("中止：目标章节包含正文内容，新载荷除标题外缺少非标题实质正文块，拒绝清空章节正文。")
 
-    payload_blocks = docx_tx.parse_xml_blocks(wire_xml)
     if not allow_resource_drop:
         docx_tx.ensure_resources_conserved(target_blocks, payload_blocks)
 
@@ -169,7 +226,13 @@ def write_section(
                 sys.exit("中止：目标章节末尾块缺少 block ID，请按上述分段 ID 调用 docs +update。")
             range_args = ["--start-block-id", start_id, "--end-block-id", end_id]
 
-    payload_body = [b for b in payload_blocks if b.tag != "title"]
+    old_table_baselines = {}
+    old_tbl_idx = 0
+    for block in target_blocks:
+        for table in block.iter("table"):
+            old_tbl_idx += 1
+            old_table_baselines[old_tbl_idx] = docx_tx.extract_table_row_baselines(table)
+
     old_logical_lines = sum(audit.block_logical_lines(b) for b in blocks)
     full_blocks_after = payload_body if replace_all else blocks[:idx] + payload_body + blocks[end:]
     new_logical_lines = sum(audit.block_logical_lines(b) for b in full_blocks_after)
@@ -178,6 +241,7 @@ def write_section(
         page_path=entry["path"],
         full_blocks_after=full_blocks_after,
         old_logical_lines=old_logical_lines,
+        old_table_baselines=old_table_baselines or None,
     )
 
     if dry_run:

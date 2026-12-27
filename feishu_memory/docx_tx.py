@@ -8,6 +8,7 @@ from collections import Counter
 from html import escape as xml_escape
 from html import unescape as xml_unescape
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 HEADING = re.compile(r"h([1-9])$")
 MERMAID_WB_RE = re.compile(r'<whiteboard\b(?![^>]*\bpath=)[^>]*\btype="mermaid"[^>]*>([\s\S]*?)</whiteboard>')
@@ -42,7 +43,9 @@ MERMAID_SUBGRAPH_PALETTE = (
     ("#7A828E", "#5C6470"),
 )
 MERMAID_SUBGRAPH_RE = re.compile(r"^\s*subgraph\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\[.*\]\s*$|\s*$)")
-DRAFT_META_RE = re.compile(r"^\s*<!--\s*feishu-memory:v1\s+obj=(\S+)\s+rev=(\d+)\s+scope=(section|all)\s*-->")
+DRAFT_META_RE = re.compile(
+    r"^\s*<!--\s*feishu-memory:v1\s+obj=(\S+)\s+rev=(\d+)\s+scope=(section|all)(?:\s+heading=(\S+))?\s*-->"
+)
 
 
 def text_with_br(el):
@@ -65,20 +68,26 @@ def strip_xml_comments(xml_content):
     return COMMENT_OR_PROTECTED_RE.sub(repl, xml_content).strip()
 
 
-def build_draft_meta_comment(obj_token, rev, scope):
-    """Build a safe single-line XML metadata header comment without raw titles."""
+def build_draft_meta_comment(obj_token, rev, scope, heading=None):
+    """Build a safe single-line XML metadata header comment with optional encoded heading."""
     safe_obj = str(obj_token).replace("--", "_")
     safe_rev = str(rev).replace("--", "_")
     safe_scope = "all" if scope == "all" else "section"
+    if safe_scope == "section" and heading is not None and str(heading).strip():
+        encoded_heading = quote(str(heading).strip(), safe="").replace("-", "%2D")
+        return f"<!-- feishu-memory:v1 obj={safe_obj} rev={safe_rev} scope=section heading={encoded_heading} -->"
     return f"<!-- feishu-memory:v1 obj={safe_obj} rev={safe_rev} scope={safe_scope} -->"
 
 
 def parse_draft_meta_comment(xml_content):
-    """Parse base obj_token and revision from a feishu-memory draft header comment if present."""
+    """Parse base obj_token, revision, scope, and optional heading from a feishu-memory draft header comment."""
     match = DRAFT_META_RE.match(xml_content or "")
     if not match:
         return None
-    return {"obj": match.group(1), "rev": int(match.group(2)), "scope": match.group(3)}
+    meta = {"obj": match.group(1), "rev": int(match.group(2)), "scope": match.group(3)}
+    if match.group(4) is not None:
+        meta["heading"] = unquote(match.group(4))
+    return meta
 
 
 def _newlines_to_br(el):
@@ -352,15 +361,31 @@ def find_section_end(blocks, start_idx, level):
     )
 
 
+def match_headings(blocks, heading):
+    """Return (kind, matches, all_headings) prioritizing exact heading text matches over substring matches."""
+    target = str(heading).strip()
+    heading_blocks = [(i, b, "".join(b.itertext()).strip()) for i, b in enumerate(blocks) if HEADING.match(b.tag)]
+    exact = [(i, b, text) for i, b, text in heading_blocks if text == target]
+    if exact:
+        return "exact", exact, heading_blocks
+    sub = [(i, b, text) for i, b, text in heading_blocks if target and target in text]
+    if sub:
+        return "substring", sub, heading_blocks
+    return "none", [], heading_blocks
+
+
 def find_heading_index(blocks, heading):
-    """Locate the first heading block matching text, or exit listing all h1..h3 headings."""
-    idx = next(
-        (i for i, b in enumerate(blocks) if HEADING.match(b.tag) and heading in "".join(b.itertext())),
-        None,
-    )
-    if idx is not None:
-        return idx
-    outline = [f"  - {b.tag}: {''.join(b.itertext()).strip()}" for b in blocks if b.tag in ("h1", "h2", "h3")]
+    """Locate a unique heading block (exact match first, then unique substring), or exit with diagnostics."""
+    kind, matches, heading_blocks = match_headings(blocks, heading)
+    if len(matches) == 1:
+        return matches[0][0]
+    if kind == "exact":
+        detail = "\n".join(f"  - [{n}] {b.tag}: {text}" for n, (_, b, text) in enumerate(matches, 1))
+        sys.exit(f"目标标题不唯一（精确匹配到 {len(matches)} 个同名标题）：{heading}\n同名标题列表：\n{detail}")
+    if kind == "substring":
+        detail = "\n".join(f"  - [{n}] {b.tag}: {text}" for n, (_, b, text) in enumerate(matches, 1))
+        sys.exit(f"目标标题存在歧义（子串匹配到 {len(matches)} 个候选标题）：{heading}\n匹配候选：\n{detail}")
+    outline = [f"  - {b.tag}: {text}" for _, b, text in heading_blocks if b.tag in ("h1", "h2", "h3")]
     detail = "\n".join(outline) if outline else "  （文档无 h1..h3 标题）"
     sys.exit(f"未找到目标标题：{heading}\n当前文档 h1..h3 标题：\n{detail}")
 
@@ -467,8 +492,34 @@ def parse_cell_elements(cell_str):
     return [p]
 
 
+def table_column_count(table):
+    """Determine expected column count from the first row, falling back to <colgroup> or max existing row width."""
+    first_tr = table.find("./thead/tr")
+    if first_tr is None:
+        first_tr = table.find(".//tr")
+    if first_tr is not None:
+        first_cells = [c for c in first_tr if c.tag in ("th", "td")]
+        if first_cells:
+            return len(first_cells)
+    cols = table.findall("./colgroup/col")
+    if cols:
+        return len(cols)
+    row_widths = [len([c for c in tr if c.tag in ("th", "td")]) for tr in table.findall(".//tr")]
+    return max(row_widths, default=0)
+
+
 def apply_table_upserts(table, row_specs):
-    """Clone a <table> and sequentially apply (key, cells) upserts while preserving colgroup and styles."""
+    """Clone a <table> and sequentially apply (key, cells) upserts while validating column width and unique keys."""
+    expected_cols = table_column_count(table)
+    seen_keys = set()
+    for key, cells in row_specs:
+        target_key = key.strip()
+        if target_key in seen_keys:
+            sys.exit(f"中止：同批 upsert-table-row 存在重复行键「{target_key}」，请合并为单条操作后再提交。")
+        seen_keys.add(target_key)
+        if expected_cols > 0 and len(cells) != expected_cols:
+            sys.exit(f"中止：表格行「{target_key}」列数不匹配（期望 {expected_cols} 列，实际传入 {len(cells)} 列）。")
+
     clone = ET.fromstring(ET.tostring(table, encoding="unicode"))
     for el in clone.iter():
         el.attrib.pop("id", None)

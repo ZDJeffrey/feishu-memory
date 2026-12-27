@@ -67,12 +67,37 @@ class WikiCache:
 
     def _load_disk_manifest(self):
         if not self.manifest_path.exists():
-            return {"nodes": {}, "gen": 0}
+            return {"space_id": str(self.space), "nodes": {}, "gen": 0}
         try:
             data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {"nodes": {}, "gen": 0}
         except (OSError, json.JSONDecodeError):
-            return {"nodes": {}, "gen": 0}
+            return {"space_id": str(self.space), "nodes": {}, "gen": 0}
+        if not isinstance(data, dict):
+            return {"space_id": str(self.space), "nodes": {}, "gen": 0}
+        disk_space = data.get("space_id")
+        if disk_space:
+            if str(disk_space) != str(self.space):
+                sys.exit(
+                    f"中止：缓存目录 {self.root} 的 manifest.json 属于空间 {disk_space}，"
+                    f"与当前配置空间 {self.space} 不一致，拒绝跨空间混用同一缓存目录。"
+                )
+        else:
+            disk_nodes = data.get("nodes")
+            if isinstance(disk_nodes, dict) and disk_nodes:
+                expected_nodes = [
+                    tok
+                    for tok in (
+                        self.config["wiki"].get("root_node"),
+                        (self.config.get("core") or {}).get("wiki_node"),
+                    )
+                    if tok
+                ]
+                if not any(tok in disk_nodes for tok in expected_nodes):
+                    sys.exit(
+                        f"中止：缓存目录 {self.root} 的旧版 manifest.json 缺少 space_id 且未包含当前空间配置的 "
+                        "root_node / core.wiki_node，拒绝跨空间复用未标记的旧镜像缓存。"
+                    )
+        return data
 
     def load_disk_nodes(self):
         """Read the latest manifest nodes dict directly from disk."""
@@ -247,6 +272,7 @@ class WikiCache:
                 removed_paths = self._apply_structural(entries, old_nodes)
                 report = self._write_bodies(entries, fetched, disk_nodes)
             self.manifest_gen = max(self.manifest_gen, disk_gen) + 1
+            self.manifest["space_id"] = str(self.space)
             self.manifest["gen"] = self.manifest_gen
             self.manifest["nodes"] = entries
             self.manifest["synced_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

@@ -409,12 +409,13 @@ def _scan_svg_texts(
                     fw = cur_inh.get("font-weight", "")
                     bold = fw.lower() == "bold" or _num(fw, 400.0) >= 700.0
                     if min_cr < 3.0:
-                        failures.append(
+                        warnings.append(
                             {
                                 "node_id": node_id,
                                 "text": snippet[:40],
                                 "light_cr": round(l_cr, 2),
                                 "dark_cr": round(d_cr, 2),
+                                "severity": "high",
                                 "reason": _classify_contrast_reason(
                                     l_cr,
                                     d_cr,
@@ -431,6 +432,7 @@ def _scan_svg_texts(
                                 "text": snippet[:40],
                                 "light_cr": round(l_cr, 2),
                                 "dark_cr": round(d_cr, 2),
+                                "severity": "moderate",
                                 "reason": "moderate_contrast",
                             }
                         )
@@ -567,7 +569,7 @@ def analyze_whiteboard(payload: Any, label: str = "<memory>") -> dict[str, Any]:
         bold = _is_bold_text(text_obj)
 
         if min_cr < 3.0:
-            failures.append(
+            warnings.append(
                 {
                     "node_id": nid,
                     "text": snippet,
@@ -577,6 +579,7 @@ def analyze_whiteboard(payload: Any, label: str = "<memory>") -> dict[str, Any]:
                     "bg_light": rgb_to_hex(bg_l),
                     "fg_dark": rgb_to_hex(fg_d),
                     "bg_dark": rgb_to_hex(bg_d),
+                    "severity": "high",
                     "reason": _classify_contrast_reason(
                         l_cr,
                         d_cr,
@@ -592,6 +595,7 @@ def analyze_whiteboard(payload: Any, label: str = "<memory>") -> dict[str, Any]:
                     "text": snippet,
                     "light_cr": round(l_cr, 2),
                     "dark_cr": round(d_cr, 2),
+                    "severity": "moderate",
                     "reason": "moderate_contrast",
                 }
             )
@@ -725,8 +729,11 @@ def _format_issue(item: dict[str, Any], level: str) -> str:
         return (
             f"  [{level}] node={item['node_id']} dangling_connector ({item['endpoint']} -> missing {item['target_id']})"
         )
+    if item.get("reason") == "invalid_json":
+        return f"  [{level}] invalid_json ({item.get('detail', '')})"
+    tag = f"{level}:{item['severity']}" if level == "WARN" and item.get("severity") == "high" else level
     return (
-        f'  [{level}] node={item["node_id"]} "{item.get("text", "")}" '
+        f'  [{tag}] node={item["node_id"]} "{item.get("text", "")}" '
         f"L={item.get('light_cr')} D={item.get('dark_cr')} ({item.get('reason')})"
     )
 
@@ -741,7 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
   - --raw-file 纯离线只读解析本地 whiteboard +export --output-type raw JSON，零网络、零飞书配置依赖。
   - --token 通过 lark-cli 并发导出指定画板 raw JSON 到临时目录并分析，不修改远端画板。
   - --doc / --all-wiki 结合本地 WikiCache 与 docs +fetch --detail full 自动提取并去重画板 token 批量体检。
-  - 判定门禁：悬空连线或任一文字 min(light_cr, dark_cr) < 3.0 报 FAIL；3.0 <= min_cr < 4.5 且非大字/粗体报 WARN。
+  - 判定门禁：悬空连线/缺失节点/JSON 解析错误报 FAIL（L0）；估算双主题对比度 <3.0 报高优先级 WARN，3.0~4.5 非大字报 WARN（L1）。
 退出码：0 全部 PASS 或仅 WARN（默认） | 1 存在 FAIL（或 --strict 下存在 WARN） | 2 参数错误
 示例：
   python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json
@@ -770,8 +777,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.raw_file:
         for path in args.raw_file:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            reports.append(analyze_whiteboard(payload, label=str(path)))
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                reports.append(analyze_whiteboard(payload, label=str(path)))
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                reports.append(
+                    {
+                        "label": str(path),
+                        "status": "FAIL",
+                        "nodes": 0,
+                        "texts": 0,
+                        "min_contrast": {"light": None, "dark": None},
+                        "failures": [{"node_id": "-", "reason": "invalid_json", "detail": str(exc)}],
+                        "warnings": [],
+                    }
+                )
 
     online_tokens: list[tuple[str, str]] = []
     cli_obj: Cli | None = None

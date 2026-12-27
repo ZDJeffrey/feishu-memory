@@ -69,7 +69,7 @@
 
 ### 离线静态与高置信度浏览器预检
 
-在仓库根目录用 Python 3.10+ 运行 [html5_check.py](../scripts/html5_check.py)（零第三方依赖），一次性完成静态门禁、无头 Chrome 深度四态运行时断言与 2×2 四宫格合图导出，**严禁子 Agent 自行手写一次性 Chrome / Node 探测脚本**：
+在仓库根目录用 Python 3.10+ 运行 [html5_check.py](../scripts/html5_check.py)（零第三方依赖），一次性完成静态门禁、无头 Chrome 四态运行时断言与 2×2 四宫格合图导出，无需另写临时 Chrome / Node 探测脚本：
 
 ```sh
 python3 scripts/html5_check.py assets/*.html
@@ -78,14 +78,14 @@ python3 scripts/html5_check.py --browser /tmp/widget.html --grid-out /tmp/widget
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-静态层逐文件检查 HTML5 文档骨架和三个必选 meta、离线资源与网络调用、宿主接口残留、暗色媒体查询或 `color-mix()`、内嵌 JSON 及原始 `</script` 风险、字面量 `getElementById` 引用及文件大小（`< 1,000,000` 字节；常规组件 `< 100 KB` 直接放行，不反复重写压缩几 KB 体积）。`--browser` 模式通过进程内临时同源服务并发调用无头 Chrome，在 `960px` 与 `360px` 亮暗四态下等待字体就绪并自动点击遍历最多 8 个离散交互态，实测零运行时异常、零横向溢出、零 `overflow: hidden/clip` 静默文本裁切、零 SVG `<text>` 越框与碰撞、双主题有效合成 WCAG 对比度达标，通过后输出定量回执 `OK <path> (<bytes> bytes) [PASS sha256=<12hex> states=<N> overflow=0 clip=0 svg_overlap=0 min_contrast(L=<x.xx>,D=<y.yy>)]`；传 `--grid-out` 时重载回干净初始态并按实际高度裁切输出单张 `≤1280px` 四宫格验收图。
+静态层逐文件检查 HTML5 文档骨架与 3 项必选 meta、离线资源与网络调用、宿主接口残留、暗色媒体查询或 `color-mix()`、内嵌 JSON 及原始 `</script` 风险、字面量 `getElementById` 引用及文件大小（`< 1,000,000` 字节；常规组件 `< 100 KB` 直接放行）。`--browser` 模式通过进程内临时同源服务并发调用无头 Chrome，在 `960px` 与 `360px` 亮暗四态下等待字体就绪并遍历最多 8 个离散交互态，检查运行时异常、横向溢出、`overflow: hidden/clip` 静默文本裁切、SVG `<text>` 越框与碰撞及双主题合成 WCAG 对比度，通过后输出定量回执 `OK <path> (<bytes> bytes) [PASS sha256=<12hex> states=<N> overflow=0 clip=0 svg_overlap=0 min_contrast(L=<x.xx>,D=<y.yy>)]`；传 `--grid-out` 时重载回干净初始态并按实际高度裁切输出单张 `≤1280px` 四宫格验收图。
 
-全部通过返回 0，任一文件违规返回 1。`--json` 输出含 `path`、`bytes`、`errors`、`browser` 与 `receipt` 的结构化诊断。
+分级判定：L0 错误（静态语法/外链/宿主残留/越限字节、运行时异常、溢出、静默裁切、SVG 越框碰撞等）返回退出码 `1`；L1 告警默认放行返回 `0`，加 `--strict` 严格验收时一并返回 `1`。`--json` 输出含 `path`、`bytes`、`errors`、`browser` 与 `receipt` 的结构化诊断。
 
 ## 在飞书中制作与维护（L1/L2 低 Token 快路径与单图停机规则）
 
-1. **优先走 L1 数据填充与 L2 标准壳层扩展，严禁整篇 `Overwrite`**：多流时间线/阶段瀑布优先复制 `assets/trace-waterfall.html` 仅替换 `<script id="trace-data">` JSON（L1 快路径，派 `Gemini Helium (Medium)`）；定制状态机复制 `assets/widget-shell.html` 填入业务 DOM 与纯函数状态推演（L2 快路径，常规派 `Gemini Helium (High)`）。首稿落盘 `/tmp/*.html` 后，一切报错修复与样式微调**强制使用 `edit_file` 局部替换，严禁调用 `write_file(Overwrite=True)` 整篇重吐 HTML**。JSON 将小于号转义为 `\u003c`，外部文本一律通过 `textContent` 挂载。
-2. 单文件包含 CSS、JS 和必要数据，声明 `use-iframe=true`、`html-box-height-mode=auto` 和描述性 `description`。不要依赖宿主 DOM、远程资源、网络、持久化、剪贴板或账户凭据。
-3. **单次成像停机与跨 Agent 回执复用**：① **L1 纯数据模板填板**在 `python3 scripts/html5_check.py --browser /tmp/widget.html` 输出 `PASS sha256=...` 全绿回执后 **0 次截图**直接交付写回；② **新建 L2 自定义交互组件**在 `html5_check.py --browser` 全绿后**最多看 1 张 `/tmp/widget_grid.png` 终态四宫格合图**确认视觉语义，后续非布局的文案或色值微调只要确定性复检全绿即禁止重复截图；③ **跨 Agent 回执复用**：子 Agent 已返回匹配当前文件 `sha256` 的 `PASS` 回执时，主 Agent 直接采信，禁止在主窗口重复截图复审，直接将 `docs +update block_replace`、`pull` 与 `lint` 归并入 `lark_mem.py batch` 写回。
+1. **优先走 L1 数据填充与 L2 标准壳层扩展**：多流时间线/阶段瀑布优先复制 `assets/trace-waterfall.html` 仅替换 `<script id="trace-data">` JSON（L1 快路径）；定制状态机复制 `assets/widget-shell.html` 填入业务 DOM 与纯函数状态推演（L2 快路径），模型与角色路由见 [Agent 协作](agent-collaboration.md) 与 `Agent 记忆/模型能力与任务分配.md`。首稿落盘 `/tmp/*.html` 后用 `edit_file` 局部修补；JSON 将 `<` 转义为 `\u003c`，外部文本通过 `textContent` 挂载。
+2. 单文件包含 CSS、JS 和必要数据，声明 `use-iframe=true`、`html-box-height-mode=auto` 和描述性 `description`，不依赖宿主 DOM、远程资源、网络、持久化、剪贴板或账户凭据。
+3. **单次成像停机与跨 Agent 回执复用**：① L1 纯数据模板填板在 `python3 scripts/html5_check.py --browser /tmp/widget.html` 输出 `PASS sha256=...` 回执后 0 次截图直接交付；② 新建 L2 自定义交互组件在 `html5_check.py --browser` 全绿后最多看 1 张 `/tmp/widget_grid.png` 终态四宫格合图确认视觉语义，后续非布局微调复检通过不再重复截图；③ 子 Agent 已返回匹配当前文件 `sha256` 的 `PASS` 回执时，主 Agent 直接采信，将 `docs +update block_replace`、`pull` 与 `lint` 归并入 `lark_mem.py batch` 写回。
 4. 用 `docs +fetch --detail full` 获取 `data-ref` 并在 `document.reference_map["html5-block"]` 中核对实际资源映射，更新后重取块 ID，缓存里的占位标签仅用于定位。
-5. 存量白板批量巡检与双主题验收统一调用 `python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json`、`--token <WB_TOKEN>`、`--doc <页面>` 或 `--all-wiki`（**0 视觉 Token**，确定性校验悬空连线、`section`/`group` 坐标归一化、SVG 内嵌暗字与浅/深双主题合成 WCAG 对比度），仅对新建复杂原生画板在 `wb_check.py` 全绿后最多看 1 张终态预览图；**严禁将成批预览图塞入主会话或调用 CUA 浏览器 `getState()` 抓取飞书网页无障碍树**。
+5. 存量白板批量巡检与双主题验收统一调用 `python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json`、`--token <WB_TOKEN>`、`--doc <页面>` 或 `--all-wiki`（0 视觉 Token：悬空连线判为 L0 `FAIL` 返回 `1`，估算对比度 `< 3.0` 与 SVG 内嵌深色无底框文本判为 L1 高优先级 `WARN`，默认退出码 `0`、`--strict` 严格验收返回 `1`），仅对新建复杂原生画板在 `wb_check.py` 全绿后最多看 1 张终态预览图，不将成批预览图塞入主会话或拉取飞书网页无障碍树。
