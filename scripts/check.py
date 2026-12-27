@@ -843,6 +843,16 @@ class FailOpenCompactHookChecks(unittest.TestCase):
                 Path.home() / ".cache/feishu-memory/sp_xyz",
             )
 
+    def test_cache_doc_re_ignores_backtick_wrapped_fragments(self):
+        self.assertEqual(
+            compact_hook.CACHE_DOC_RE.findall("`~/.cache/feishu-memory/7696/docs/` (especially `a/b.md`)"),
+            [],
+        )
+        self.assertEqual(
+            compact_hook.CACHE_DOC_RE.findall("cat ~/.cache/feishu-memory/7696/docs/x/y.md"),
+            [("7696", "x/y.md")],
+        )
+
 
 class ClientCacheAndDocumentsChecks(unittest.TestCase):
     def setUp(self):

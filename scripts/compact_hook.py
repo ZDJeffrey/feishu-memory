@@ -29,7 +29,7 @@ ACTIVATION_RE = re.compile(
     r"|(?:启用|开启|使用|调用|加载|enable|use|activate)\s*(?:\$|/|@)?feishu-memory(?![A-Za-z0-9_/-])",
     re.IGNORECASE,
 )
-CACHE_DOC_RE = re.compile(r"\.cache/feishu-memory/([A-Za-z0-9_-]+)/docs/([^\"'\\\r\n]+?\.md)")
+CACHE_DOC_RE = re.compile(r"\.cache/feishu-memory/([A-Za-z0-9_-]+)/docs/([^\"'`\\\r\n]+?\.md)")
 CORE_REL = "知识与协作入口/核心协作准则 · 摘要.md"
 
 
@@ -155,7 +155,7 @@ def scan_transcript(transcript_path, state):
         for raw_prefix in dict.fromkeys((mirror_env.rstrip("/"), str(Path(mirror_env).expanduser()).rstrip("/"))):
             if raw_prefix:
                 mirror_markers.append(raw_prefix.lower().encode("utf-8"))
-                mirror_doc_res.append(re.compile(re.escape(raw_prefix) + r"/docs/([^\"'\\\r\n]+?\.md)"))
+                mirror_doc_res.append(re.compile(re.escape(raw_prefix) + r"/docs/([^\"'`\\\r\n]+?\.md)"))
 
     with path.open("rb") as fh:
         fh.seek(offset)
