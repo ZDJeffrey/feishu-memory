@@ -4,34 +4,166 @@ import re
 import sys
 from pathlib import Path
 
-from feishu_memory.docx_tx import HEADING, parse_xml_blocks, text_with_br
+from feishu_memory.docx_tx import parse_xml_blocks, text_with_br
 
-DISCLAIMER_RE = re.compile(
-    r"不代表|不能据此|不等同于|不构成|不是最优值|不是最低|不能外推|不能单独归因|"
-    r"仅用于筛选|尚不能断言|简化伪代码|省略了?错误处理|本轮未验证"
-)
-QUIZ_RE = re.compile(r"想一想为什么|先猜一猜|试着预测|不妨想一想")
-FRAGMENT_COLON_RE = re.compile(r"^(?:可能有|主要有|原因有|包括)[^。]{0,8}[:：]$")
-INDEX_HEADER_RE = re.compile(r"页面|子页|目录|按任务查找|内容摘要|当前状态|主题")
 SKIP_PROSE_TAGS = frozenset({"pre", "code", "whiteboard", "latex"})
 BLOCK_BREAK_TAGS = frozenset({"p", "li", "td", "th", "blockquote", "callout", *(f"h{i}" for i in range(1, 10))})
-BLOAT_EXEMPT_SUFFIXES = ("部署配置快照.md", "技术写作学习指南.md")
 ARCHIVE_DIR_MARKERS = ("历史归档/", "论文/每日导读/2026-11/")
 MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-MD_TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-+:?\s*\|)+\s*$")
-MD_NON_PARA_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|>|(?:---+|\*\*\*+|___+)\s*$)")
-MD_HTML_BLOCK_RE = re.compile(r"^\s*</?(?:callout|whiteboard|pre|table|ul|ol|hr|title|latex)\b", re.IGNORECASE)
-MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-MD_BOLD_RE = re.compile(r"\*\*.+?\*\*|<b>.+?</b>")
 XML_INLINE_TAG_RE = re.compile(r"<[^>]+>")
 XML_SKIP_OPEN_RE = re.compile(r"^\s*<(pre|whiteboard|latex)\b", re.IGNORECASE)
-CALLOUT_OPEN_RE = re.compile(r"^\s*<callout\b", re.IGNORECASE)
-CALLOUT_CLOSE_RE = re.compile(r"^\s*</callout>", re.IGNORECASE)
-HTML_LINK_RE = re.compile(r"<a\b", re.IGNORECASE)
-BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 INLINE_CODE_RE = re.compile(r"(`+)([^`]|[^`].*?[^`])\1")
 XML_SKIP_BLOCK_RE = re.compile(r"<(pre|whiteboard|latex|code)\b[^>]*>[\s\S]*?</\1>", re.IGNORECASE)
+RAW_DOLLAR_MATH_RE = re.compile(
+    r"\$\$(?=\S)([^$\n]{1,200}?)(?<=\S)\$\$"
+    r"|(?<!\\)\$(?!\$)(?=\S)([^$\n]{1,160}?)(?<=\S)\$(?!\$)"
+)
+ESCAPED_MD_MATH_RE = re.compile(r"\\\$(?=\S)([^$\n]{1,160}?)(?<=\S)\\\$")
+BARE_LATEX_CMD_RE = re.compile(
+    r"\\\([\s\S]{1,160}?\\\)|\\\[[\s\S]{1,200}?\\\]"
+    r"|\\(?:frac|sum|prod|lfloor|rfloor|lceil|rceil|operatorname|mathrm|mathcal|mathbf"
+    r"|approx|leq|geq|times|cdot|infty|alpha|beta|gamma|delta|lambda|pi|sigma|mu|nu|ell"
+    r"|tau|omega|widehat|tilde|bmod|pmod)\b"
+)
+LATEX_NON_ASCII_PUNCT_RE = re.compile(r"[\u2013\u2014\u2212\uff01-\uff5e\u3000-\u303f]")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+INLINE_CODE_EXEMPT_SUFFIXES = ("写作规范.md", "写作总则.md")
+_UNIT_PAT = (
+    r"(?:%|×|x|pp|B|KB|KiB|MB|MiB|GB|GiB|TB|TiB|K|M|G|ms|s|us|μs|ns|min|h"
+    r"|Hz|MHz|GHz|RPM|RPS|QPS|FPS|dB|tok/s|tokens?|字节|帧|层|卡|步)"
+    r"(?:/(?:s|tok|token|卡|块|层|步|peer|rank))?"
+)
+INLINE_CODE_NUM_UNIT_RE = re.compile(
+    rf"^[+\-−]?\d+(?:[.,]\d+)?(?:\s*{_UNIT_PAT})?"
+    rf"(?:\s*(?:[~～\-–—]|->|→|/)\s*[+\-−]?\d+(?:[.,]\d+)?(?:\s*{_UNIT_PAT})?)*$"
+)
+INLINE_CODE_SPEC_VER_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?MP|\d+p(?:\d+f)?|\d+\s*[×x]\s*\d+(?:\s*[×x]\s*\d+)?"
+    r"|\d+p[、,\s]+\d+\s*帧|v\d+(?:\.\d+){1,3}"
+    r"|(?:SP|TP|PP|DP|EP|CP|FSDP|HSDP)\d*"
+    r"|[TBE]\d+(?:[–\-~][TBE]?\d+)?|LB\d+[a-z]?"
+    r"|[KDNP]\s*=\s*\d+(?:[–\-~]\d+)?)$"
+)
+INLINE_CODE_PROSE_TERM_RE = re.compile(
+    r"^(?:A100|H20|H100|H800|B200|L20|L4|L40S?|V100|(?:RTX\s*)?(?:5090|4090|3090|PRO\s*5000)"
+    r"|NVLink|NVSwitch|PCIe|RDMA|RoCE|InfiniBand|SHM|NV12|NV18"
+    r"|FP8|FP16|BF16|FP32|TF32|INT8|INT4|int4|int8|fp8|fp16|bf16"
+    r"|cubin|PTX|SASS|ELF"
+    r"|AllGather|AllToAll|All-to-All|ReduceScatter|AllReduce|Broadcast|allgather|H2D|D2H|D2D|P2P|VMM|NUMA|DMA|OOM"
+    r"|CUDA\s+Graph|Eager|Wan|H3|MiniMax-H3|Wan2\.2(?:-I2V|\s+I2V)?|MiniMax[\s-]H3[\s-]Image|ElasticFusers|ElaSim|TridentServe|SageAttention"
+    r"|PAA|DLO|TMS|SAR|MSAR|FSAR|RPM|SLO|PSNR|IQR|pp|Encoder|Decoder|DiT|encoder|decoder|dit|dit_high|dit_low|DiT_high|DiT_low|all_stages|All\s+Stages|On-Demand|rank-local"
+    r"|Mono\.?|Elastic\.?|Disagg\.?|Disagg(?:regated)?|Monolithic"
+    r"|(?:Mono|Disagg|Elastic|Fixed)\.?(?:\s*\([^)]+\)|@[A-Za-z0-9_]+|_[A-Za-z0-9_]+|\s+K=\d+)"
+    r"|EF_[A-Za-z0-9_+\s]+|(?:M0|LB\d+[a-z]?)_[A-Za-z0-9_]+"
+    r"|(?:h3|wan)_0\d(?:\s+[A-Za-z0-9_@]+)?|(?:disagg|mono)_p\d+|static_mono_[A-Za-z0-9_@]+|four_tier_\w+|three_tier_\w+"
+    r"|pooled_(?:fluid_dual_v\d+|edf|fcfs|mono)|profiles_\w+|Single_\w+|Multi_\w+|H3_(?:4MP|16MP|Mix)"
+    r"|niah_[A-Za-z0-9_]+)$"
+)
+INLINE_CODE_MATH_OP_RE = re.compile(r"[≥≤≠≈±×÷Δ∑∏∞−]|\\\|Δ")
+MD_BOLD_CODE_RE = re.compile(
+    r"\*\*`[^`\n]+`\*\*|<b\b[^>]*>\s*<code>[\s\S]*?</code>\s*</b>|<code>\s*<b\b[^>]*>[\s\S]*?</b>\s*</code>",
+    re.IGNORECASE,
+)
+MD_LINK_CODE_RE = re.compile(
+    r"\[`([^`\n]+)`\]\([^)\n]+\)|<a\b[^>]*>\s*<code>([\s\S]*?)</code>\s*</a>",
+    re.IGNORECASE,
+)
+COMMIT_HASH_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _is_math_dollar_inner(inner):
+    s = inner.strip()
+    if not s or re.match(r"^\d+(?:[.,]\d+)?\s*[-~～]\s*$", s):
+        return False
+    if "\\" in s:
+        return True
+    if CJK_RE.search(s):
+        return False
+    return bool(re.search(r"[A-Za-z^_{}=<>]", s))
+
+
+def _check_unrendered_latex_prose(prose_text, prefix=""):
+    errors = []
+    for m in RAW_DOLLAR_MATH_RE.finditer(prose_text):
+        inner = m.group(1) if m.group(1) is not None else m.group(2)
+        if _is_math_dollar_inner(inner):
+            errors.append(
+                f"{prefix}[unrendered_latex] 正文出现未渲染的裸美元公式「{m.group(0)[:60]}」"
+                " — 飞书 DocxXML 须改用 <latex>…</latex>，简单单参数或数值直接写纯文本"
+            )
+    scrubbed = RAW_DOLLAR_MATH_RE.sub(" ", prose_text)
+    for m in BARE_LATEX_CMD_RE.finditer(scrubbed):
+        errors.append(
+            f"{prefix}[unrendered_latex] 正文出现裸露 LaTeX 命令「{m.group(0)[:60]}」"
+            " — 请包裹在 <latex>…</latex> 内或改用纯文本 Unicode 符号"
+        )
+    return errors
+
+
+def _check_collapsed_code_block(code_text, lang="", prefix=""):
+    non_empty = [ln.strip() for ln in code_text.splitlines() if ln.strip()]
+    if len(non_empty) != 1:
+        return []
+    line = non_empty[0]
+    lang_low = (lang or "").strip().lower()
+    is_collapsed = (
+        bool(re.search(r"\\\s+(?:--?[A-Za-z]|[A-Za-z_][A-Za-z0-9_]*=)", line))
+        or (lang_low in ("yaml", "yml") and len(re.findall(r"(?:^|\s)[A-Za-z0-9_.-]+\s*:", line)) >= 3)
+        or (
+            lang_low in ("python", "py")
+            and bool(re.search(r":\s{2,}\S|\b(?:import|from)\s+\S+\s+(?:import|from|def|class)\b", line))
+        )
+        or (
+            lang_low in ("bash", "sh", "zsh", "shell")
+            and len(re.findall(r"(?:^|\s{2,})(?:export|source|cd|mkdir|python3?|pytest|git|curl|docker)\b", line)) >= 3
+        )
+    )
+    if not is_collapsed:
+        return []
+    return [
+        f"{prefix}[collapsed_code_block] 代码块疑似丢失换行被压成单行（{len(line)} 字：{line[:55]}…）"
+        " — 经 write-section 提交可自动转为 <br />，直接调 docs +update 须显式保留 <br />"
+    ]
+
+
+def _classify_inline_code_abuse(token):
+    s = " ".join(token.split())
+    if not s:
+        return None
+    if INLINE_CODE_NUM_UNIT_RE.match(s):
+        return "数值/百分比/带单位物理量应直接写纯文本"
+    if INLINE_CODE_SPEC_VER_RE.match(s):
+        return "分辨率规格/并行简称/版本号/实验批次应直接写纯文本"
+    if INLINE_CODE_PROSE_TERM_RE.match(s):
+        return "硬件/精度/通用格式/机制名/对比方案与场景代号应直接写纯文本"
+    if INLINE_CODE_MATH_OP_RE.search(s):
+        return "算式/不等式/指标差值应写纯文本 Unicode 或 <latex>，禁塞入 <code>"
+    if " / " in s and "--" not in s and "=" not in s:
+        return "含空格斜杠的并列概念不是合法代码标识符，应改为纯文本"
+    return None
+
+
+def _format_inline_code_warnings(bad_pairs, stacked_tokens, prefix=""):
+    warnings = []
+    if stacked_tokens:
+        samples = "、".join(f"「{t[:32]}」" for t in dict.fromkeys(stacked_tokens))
+        warnings.append(
+            f"{prefix}[inline_code_abuse] 链接或粗体与行内代码叠加（{samples}）"
+            " — 提交哈希直接写纯文本超链接，重点结论仅保留单一粗体样式"
+        )
+    if bad_pairs:
+        seen = {}
+        for tok, reason in bad_pairs:
+            seen.setdefault(tok, reason)
+        sample_items = list(seen.items())[:8]
+        detail = "；".join(f"「{tok[:36]}」（{reason}）" for tok, reason in sample_items)
+        more = (
+            f" 等共 {len(bad_pairs)} 处（{len(seen)} 类词条）"
+            if len(seen) > 8 or len(bad_pairs) > len(sample_items)
+            else ""
+        )
+        warnings.append(f"{prefix}[inline_code_abuse] 非代码字面量误用行内代码：{detail}{more}")
+    return warnings
 
 
 def strip_header(text):
@@ -54,117 +186,6 @@ def block_logical_lines(block):
     return 1
 
 
-def _sentence_snippet(text, start, end):
-    left = max((text.rfind(sep, 0, start) for sep in "。！？\n"), default=-1)
-    right_candidates = [idx for sep in "。！？\n" if (idx := text.find(sep, end)) != -1]
-    right = min(right_candidates) + 1 if right_candidates else len(text)
-    snippet = " ".join(text[left + 1 : right].split())
-    return snippet[:100] + ("…" if len(snippet) > 100 else "")
-
-
-def _check_prose_rules(prose_text, page_path="", prefix=""):
-    warnings = []
-    if not page_path.endswith("写作规范.md"):
-        for m in DISCLAIMER_RE.finditer(prose_text):
-            snippet = _sentence_snippet(prose_text, m.start(), m.end())
-            warnings.append(
-                f"{prefix}[anti_disclaimer] 命中免责词「{m.group(0)}」（片段：{snippet}）"
-                " — 若非反直觉边界辨析，建议改为正面陈述已验证条件或待验收范围"
-            )
-    if "交互学习" not in page_path and not page_path.endswith("写作规范.md"):
-        for m in QUIZ_RE.finditer(prose_text):
-            snippet = _sentence_snippet(prose_text, m.start(), m.end())
-            warnings.append(
-                f"{prefix}[anti_fragment_and_quiz] 命中课堂猜谜腔「{m.group(0)}」（片段：{snippet}）"
-                " — 直接给出机制结论，仅在交互学习页保留引导提问"
-            )
-    return warnings
-
-
-def _check_block_rules(block_items, prefix=""):
-    hard_errors = []
-    soft_warnings = []
-    run = []
-
-    def flush_run():
-        if len(run) >= 4:
-            soft_warnings.append(
-                f"{prefix}[anti_text_wall] 连续 {len(run)} 段超过 110 字且均无粗体"
-                f"（首段：{run[0][:45]}…）— 请在段首直给结论并用 <b>…</b> 标出关键结论或核心指标"
-            )
-        run.clear()
-
-    for idx, (is_heading, is_para, text, has_bold) in enumerate(block_items):
-        if is_para and len(text) > 110 and not has_bold:
-            run.append(text)
-        else:
-            flush_run()
-        if is_heading and idx + 1 < len(block_items) and block_items[idx + 1][1]:
-            compact = re.sub(r"\s+", "", block_items[idx + 1][2])
-            if (len(compact) <= 6 and compact.endswith("。")) or FRAGMENT_COLON_RE.match(compact):
-                soft_warnings.append(
-                    f"{prefix}[anti_fragment_and_quiz] 标题后紧跟断头短句或悬空冒号「{compact}」"
-                    " — 请用完整主谓宾结论句直接承接标题"
-                )
-    flush_run()
-    return hard_errors, soft_warnings
-
-
-def _check_table_cells(header_cells, body_rows, table_idx, prefix="", old_row_baselines=None):
-    hard_errors = []
-    soft_warnings = []
-    col_count = len(header_cells)
-    header_text = " ".join(header_cells)
-    is_index = 0 < col_count <= 3 and bool(INDEX_HEADER_RE.search(header_text))
-    hard_char_limit = 380 if is_index else 650
-    soft_char_limit = 190 if is_index else 320
-    br_limit = 2 if is_index else 4
-    kind = "索引表" if is_index else "技术表"
-    for r_idx, row in enumerate(body_rows, 1):
-        row_key = row[0][0] if row else ""
-        old_cells = old_row_baselines.get(row_key) if old_row_baselines else None
-        for c_idx, (cell_text, br_count, a_count) in enumerate(row, 1):
-            old_len, old_links = old_cells[c_idx - 1] if old_cells and c_idx - 1 < len(old_cells) else (None, None)
-            if len(cell_text) > hard_char_limit:
-                if old_len is not None and old_len > hard_char_limit and len(cell_text) <= old_len:
-                    soft_warnings.append(
-                        f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                        f"文本 {len(cell_text)} 字仍超过上限 {hard_char_limit}（较原 {old_len} 字未恶化，已降级放行）"
-                    )
-                else:
-                    hard_errors.append(
-                        f"{prefix}[hard_extreme_bloat] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                        f"文本 {len(cell_text)} 字超过硬上限 {hard_char_limit}（{cell_text[:35]}…）"
-                    )
-            elif len(cell_text) > soft_char_limit:
-                soft_warnings.append(
-                    f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                    f"文本 {len(cell_text)} 字超过推荐上限 {soft_char_limit}（{cell_text[:35]}…）"
-                )
-            if br_count > br_limit:
-                soft_warnings.append(
-                    f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                    f"含 {br_count} 个 <br> 超过上限 {br_limit}"
-                )
-            if is_index and a_count > 8:
-                if old_links is not None and old_links > 8 and a_count <= old_links:
-                    soft_warnings.append(
-                        f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                        f"含 {a_count} 个链接仍超过上限 8（较原 {old_links} 个未恶化，已降级放行）"
-                    )
-                else:
-                    hard_errors.append(
-                        f"{prefix}[hard_extreme_bloat] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                        f"含 {a_count} 个链接超过硬上限 8"
-                    )
-            elif is_index and a_count > 4:
-                soft_warnings.append(
-                    f"{prefix}[anti_fat_cell] 第 {table_idx} 个{kind}第 {r_idx} 行第 {c_idx} 列"
-                    f"含 {a_count} 个链接超过上限 4"
-                )
-    return hard_errors, soft_warnings
-
-
 def _extract_xml_prose(el):
     if el.tag in SKIP_PROSE_TAGS:
         return ""
@@ -177,103 +198,69 @@ def _extract_xml_prose(el):
     return "".join(parts)
 
 
-def _check_page_bloat(logical_lines, page_path, soft_limit, hard_limit, label, prefix="", old_logical_lines=None):
-    if "历史归档/" in page_path or page_path.endswith(BLOAT_EXEMPT_SUFFIXES):
-        return [], []
-    if logical_lines > hard_limit:
-        if old_logical_lines is not None and old_logical_lines > hard_limit and logical_lines <= old_logical_lines:
-            return [], [
-                f"{prefix}[anti_append_bloat] {label} {logical_lines} 仍超过硬上限 {hard_limit}"
-                f"（较原 {old_logical_lines} 行未恶化，已降级放行）— 建议继续合并过时轮次或拆分归档"
-            ]
-        delta = f"（较原 {old_logical_lines} 行继续膨胀）" if old_logical_lines is not None else ""
-        return [
-            f"{prefix}[hard_extreme_bloat] {label} {logical_lines} 超过硬上限 {hard_limit}{delta}"
-            " — 极端膨胀：请破坏性合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页"
-        ], []
-    if logical_lines > soft_limit:
-        return [], [
-            f"{prefix}[anti_append_bloat] {label} {logical_lines} 超过推荐上限 {soft_limit}"
-            " — 建议评估合并过时轮次、将旧阶段移入 历史归档/ 或拆分为均衡子页"
-        ]
-    return [], []
-
-
-def find_xml_lint_issues(
-    xml_text,
-    page_path="",
-    full_blocks_after=None,
-    old_logical_lines=None,
-    old_table_baselines=None,
-):
-    """Collect (hard_errors, soft_warnings) for a DocxXML payload with monotonic non-regression support."""
+def find_xml_lint_issues(xml_text, page_path=""):
+    """Collect deterministic (hard_errors, soft_warnings) for a DocxXML payload."""
     parsed = parse_xml_blocks(xml_text)
     top_blocks = [b for b in parsed if b.tag != "title"]
     prose = "\n".join(_extract_xml_prose(b) for b in top_blocks)
-    hard_errors = []
-    soft_warnings = _check_prose_rules(prose, page_path=page_path)
+    hard_errors = _check_unrendered_latex_prose(prose)
+    soft_warnings = []
 
-    block_items = [
-        (bool(HEADING.match(b.tag)), b.tag == "p", "".join(b.itertext()).strip(), b.find(".//b") is not None)
-        for b in top_blocks
-    ]
-    block_hard, block_soft = _check_block_rules(block_items)
-    hard_errors.extend(block_hard)
-    soft_warnings.extend(block_soft)
-
-    table_idx = 0
     for block in top_blocks:
-        for table in block.iter("table"):
-            table_idx += 1
-            head_tr = table.find("./thead/tr")
-            if head_tr is None:
-                head_tr = next((tr for tr in table.findall(".//tr") if tr.find("th") is not None), None)
-            header_cells = (
-                ["".join(c.itertext()).strip() for c in head_tr if c.tag in ("th", "td")] if head_tr is not None else []
-            )
-            body_rows = []
-            for tr in table.findall("./tbody/tr"):
-                row = [
-                    ("".join(td.itertext()).strip(), sum(1 for _ in td.iter("br")), sum(1 for _ in td.iter("a")))
-                    for td in tr.findall("td")
-                ]
-                if row:
-                    body_rows.append(row)
-            row_base = old_table_baselines.get(table_idx) if isinstance(old_table_baselines, dict) else None
-            tbl_hard, tbl_soft = _check_table_cells(header_cells, body_rows, table_idx, old_row_baselines=row_base)
-            hard_errors.extend(tbl_hard)
-            soft_warnings.extend(tbl_soft)
+        if block.tag == "pre":
+            lang = block.attrib.get("lang") or block.attrib.get("language") or ""
+            soft_warnings.extend(_check_collapsed_code_block(text_with_br(block), lang=lang))
+        for lt in block.iter("latex"):
+            lt_text = "".join(lt.itertext()).strip()
+            if len(lt_text) >= 2 and lt_text.startswith("$") and lt_text.endswith("$"):
+                hard_errors.append(
+                    f"[unrendered_latex] <latex> 内部多套了美元符「{lt_text[:50]}」— 请直接写纯 LaTeX 源码"
+                )
+            elif LATEX_NON_ASCII_PUNCT_RE.search(lt_text):
+                hard_errors.append(
+                    f"[unrendered_latex] <latex> 内含非 ASCII 标点「{lt_text[:50]}」— 请改用纯 ASCII 符号或移出 <latex>"
+                )
 
-    blocks_for_size = top_blocks if full_blocks_after is None else [b for b in full_blocks_after if b.tag != "title"]
-    logical_lines = sum(block_logical_lines(b) for b in blocks_for_size)
-    bloat_hard, bloat_soft = _check_page_bloat(
-        logical_lines,
-        page_path,
-        420,
-        750,
-        "文档逻辑行数",
-        old_logical_lines=old_logical_lines,
-    )
-    hard_errors.extend(bloat_hard)
-    soft_warnings.extend(bloat_soft)
+    if not any(m in page_path for m in ARCHIVE_DIR_MARKERS) and not page_path.endswith(INLINE_CODE_EXEMPT_SUFFIXES):
+        bad_codes = []
+        stacked_codes = []
+        for block in top_blocks:
+            parent_map = {child: parent for parent in block.iter() for child in parent}
+            for el in block.iter():
+                if el.tag == "b":
+                    for sub in el.findall(".//code"):
+                        txt = "".join(sub.itertext()).strip()
+                        if txt:
+                            stacked_codes.append(f"<b><code>{txt}</code></b>")
+                elif el.tag == "a":
+                    for sub in el.findall(".//code"):
+                        txt = "".join(sub.itertext()).strip()
+                        if txt and (COMMIT_HASH_RE.match(txt) or _classify_inline_code_abuse(txt)):
+                            stacked_codes.append(f"<a><code>{txt}</code></a>")
+                elif el.tag == "code":
+                    if parent_map.get(el) is not None and parent_map[el].tag == "pre":
+                        continue
+                    for sub in el:
+                        if sub.tag == "b":
+                            txt = "".join(el.itertext()).strip()
+                            if txt:
+                                stacked_codes.append(f"<code><b>{txt}</b></code>")
+                        elif sub.tag == "a":
+                            txt = "".join(el.itertext()).strip()
+                            if txt and (COMMIT_HASH_RE.match(txt) or _classify_inline_code_abuse(txt)):
+                                stacked_codes.append(f"<code><a>{txt}</a></code>")
+                    code_txt = "".join(el.itertext()).strip()
+                    reason = _classify_inline_code_abuse(code_txt)
+                    if reason:
+                        bad_codes.append((code_txt, reason))
+        soft_warnings.extend(_format_inline_code_warnings(bad_codes, stacked_codes))
+
     return hard_errors, soft_warnings
 
 
-def lint_xml_payload(
-    xml_text,
-    page_path="",
-    full_blocks_after=None,
-    old_logical_lines=None,
-    old_table_baselines=None,
-):
+def lint_xml_payload(xml_text, page_path=""):
     """Tiered pre-write gate: abort with sys.exit on L0 hard errors and return L1 soft warnings."""
-    hard_errors, soft_warnings = find_xml_lint_issues(
-        xml_text,
-        page_path=page_path,
-        full_blocks_after=full_blocks_after,
-        old_logical_lines=old_logical_lines,
-        old_table_baselines=old_table_baselines,
-    )
+    hard_errors, soft_warnings = find_xml_lint_issues(xml_text, page_path=page_path)
     if hard_errors:
         sys.exit("DocxXML L0 安全门禁未通过，已中止写入：\n" + "\n".join(f"- {item}" for item in hard_errors))
     return soft_warnings
@@ -323,194 +310,103 @@ def lint_xml_files(xml_files, page_hint="", strict=False):
     print(f"xml lint clean: {len(paths)} files ({total_logical_lines} logical lines)")
 
 
-def _md_plain_text(raw):
-    text = BR_TAG_RE.sub(" ", raw)
-    text = MD_LINK_RE.sub(r"\1", text)
-    text = XML_INLINE_TAG_RE.sub("", text)
-    text = text.replace("**", "").replace("__", "").replace("`", "")
-    return " ".join(text.split())
-
-
-def _split_md_table_row(line):
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|") and not s.endswith("\\|"):
-        s = s[:-1]
-    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", s)]
-
-
 def _strip_md_code(raw):
     return INLINE_CODE_RE.sub(" ", XML_SKIP_BLOCK_RE.sub(" ", raw))
 
 
 def find_markdown_lint_issues(md_text, page_path=""):
-    """Collect equivalent writing and scale violations for a cached Markdown file."""
+    """Collect deterministic syntax and literal markup diagnostics for a cached Markdown file."""
     body = strip_header(md_text)
     prefix = f"{page_path}: " if page_path else ""
     lines = body.splitlines()
     prose_lines = []
-    top_blocks = []
-    table_hard = []
-    table_soft = []
-    para_buf = []
-    table_idx = 0
-    logical_lines = 0
 
     fence_char = None
     fence_len = 0
+    fence_lang = ""
+    fence_lines = []
+    fence_warnings = []
     xml_skip_tag = None
-    callout_depth = 0
 
-    def flush_para():
-        if not para_buf:
-            return
-        raw_para = " ".join(part.strip() for part in para_buf)
-        para_buf.clear()
-        has_bold = bool(MD_BOLD_RE.search(_strip_md_code(raw_para)))
-        plain = _md_plain_text(raw_para)
-        if plain:
-            top_blocks.append((False, True, plain, has_bold))
-
-    i = 0
-    while i < len(lines):
-        line = lines[i]
+    for line in lines:
         stripped = line.strip()
         if stripped.startswith("<title>") and stripped.endswith("</title>"):
-            i += 1
             continue
 
         fence_m = MD_FENCE_RE.match(line)
         if fence_char is not None:
-            if stripped:
-                logical_lines += 1
             if fence_m and fence_m.group(1)[0] == fence_char and len(fence_m.group(1)) >= fence_len:
-                if stripped == fence_m.group(1):
-                    logical_lines -= 1
+                if fence_lang != "mermaid" and not any(m in page_path for m in ARCHIVE_DIR_MARKERS):
+                    fence_warnings.extend(
+                        _check_collapsed_code_block("\n".join(fence_lines), lang=fence_lang, prefix=prefix)
+                    )
                 fence_char = None
                 fence_len = 0
-            i += 1
+                fence_lang = ""
+                fence_lines.clear()
+            else:
+                fence_lines.append(line)
             continue
 
         if fence_m:
-            flush_para()
-            top_blocks.append((False, False, "", False))
             fence_char = fence_m.group(1)[0]
             fence_len = len(fence_m.group(1))
-            i += 1
+            fence_lang = stripped[fence_len:].strip().lower()
+            fence_lines.clear()
             continue
 
         if xml_skip_tag is not None:
-            if stripped:
-                logical_lines += 1
             if f"</{xml_skip_tag}>" in stripped.lower():
                 xml_skip_tag = None
-            i += 1
             continue
 
         skip_open = XML_SKIP_OPEN_RE.match(line)
         if skip_open:
-            flush_para()
-            top_blocks.append((False, False, "", False))
-            if stripped:
-                logical_lines += 1
             tag = skip_open.group(1).lower()
             if f"</{tag}>" not in line.lower() and not stripped.endswith("/>"):
                 xml_skip_tag = tag
-            i += 1
             continue
-
-        if CALLOUT_OPEN_RE.match(line):
-            flush_para()
-            top_blocks.append((False, False, "", False))
-            callout_depth += 1
-            if stripped:
-                logical_lines += 1
-            i += 1
-            continue
-
-        if CALLOUT_CLOSE_RE.match(line):
-            callout_depth = max(0, callout_depth - 1)
-            if stripped:
-                logical_lines += 1
-            i += 1
-            continue
-
-        if stripped and not MD_TABLE_SEP_RE.match(stripped):
-            logical_lines += 1
 
         prose_lines.append(_strip_md_code(line))
 
-        if callout_depth > 0:
-            i += 1
-            continue
-
-        if not stripped:
-            flush_para()
-            i += 1
-            continue
-
-        if (
-            stripped.startswith("|")
-            and stripped.endswith("|")
-            and i + 1 < len(lines)
-            and MD_TABLE_SEP_RE.match(lines[i + 1].strip())
-        ):
-            flush_para()
-            top_blocks.append((False, False, "", False))
-            table_idx += 1
-            header_cells = [_md_plain_text(c) for c in _split_md_table_row(line)]
-            i += 2
-            body_rows = []
-            while i < len(lines):
-                row_s = lines[i].strip()
-                if not (row_s.startswith("|") and row_s.endswith("|")):
-                    break
-                logical_lines += 1
-                prose_lines.append(_strip_md_code(lines[i]))
-                raw_cells = _split_md_table_row(lines[i])
-                row = [
-                    (
-                        _md_plain_text(cell),
-                        len(BR_TAG_RE.findall(cell)),
-                        len(MD_LINK_RE.findall(cell)) + len(HTML_LINK_RE.findall(cell)),
-                    )
-                    for cell in raw_cells
-                ]
-                if row:
-                    body_rows.append(row)
-                i += 1
-            tbl_hard, tbl_soft = _check_table_cells(header_cells, body_rows, table_idx, prefix=prefix)
-            table_hard.extend(tbl_hard)
-            table_soft.extend(tbl_soft)
-            continue
-
-        heading_m = MD_HEADING_RE.match(stripped)
-        if heading_m:
-            flush_para()
-            top_blocks.append((True, False, _md_plain_text(heading_m.group(2)), False))
-            i += 1
-            continue
-
-        if MD_NON_PARA_RE.match(line) or MD_HTML_BLOCK_RE.match(line):
-            flush_para()
-            top_blocks.append((False, False, "", False))
-            i += 1
-            continue
-
-        para_buf.append(line)
-        i += 1
-
-    flush_para()
-
-    block_hard, block_soft = _check_block_rules(top_blocks, prefix=prefix)
-    bloat_hard, bloat_soft = _check_page_bloat(logical_lines, page_path, 480, 850, "文档逻辑非空行数", prefix=prefix)
-
-    hard_errors = list(block_hard)
-    soft_warnings = _check_prose_rules("\n".join(prose_lines), page_path=page_path, prefix=prefix)
-    soft_warnings.extend(table_hard)
-    soft_warnings.extend(table_soft)
-    soft_warnings.extend(block_soft)
-    soft_warnings.extend(bloat_hard)
-    soft_warnings.extend(bloat_soft)
+    prose_joined = "\n".join(prose_lines)
+    hard_errors = []
+    soft_warnings = []
+    if not any(m in page_path for m in ARCHIVE_DIR_MARKERS):
+        for m in ESCAPED_MD_MATH_RE.finditer(prose_joined):
+            if _is_math_dollar_inner(m.group(1)):
+                soft_warnings.append(
+                    f"{prefix}[unrendered_latex] 检测到飞书未渲染公式转义残留「{m.group(0)[:60]}」"
+                    " — 远端文本被写成了裸 $…$，请用 <latex>…</latex> 重新写回"
+                )
+        no_valid_math = re.sub(
+            r"\$\$[\s\S]{1,800}?\$\$|(?<!\\)\$(?!\$)[^$\n]{1,600}?(?<!\\)\$(?!\$)", " ", prose_joined
+        )
+        no_escaped_math = ESCAPED_MD_MATH_RE.sub(" ", no_valid_math)
+        for m in BARE_LATEX_CMD_RE.finditer(no_escaped_math):
+            soft_warnings.append(
+                f"{prefix}[unrendered_latex] 正文出现裸露 LaTeX 命令「{m.group(0)[:60]}」"
+                " — 请在 DocxXML 中包裹于 <latex>…</latex>"
+            )
+    if not any(m in page_path for m in ARCHIVE_DIR_MARKERS) and not page_path.endswith(INLINE_CODE_EXEMPT_SUFFIXES):
+        md_no_fence = re.sub(r"(?m)^\s*(`{3,}|~{3,})[\s\S]*?^\s*\1\s*$", "", body)
+        md_no_pre = re.sub(r"<(pre|whiteboard)\b[^>]*>[\s\S]*?</\1>", "", md_no_fence, flags=re.IGNORECASE)
+        stacked_md = [m.group(0) for m in MD_BOLD_CODE_RE.finditer(md_no_pre)]
+        for lm in MD_LINK_CODE_RE.finditer(md_no_pre):
+            ltxt = XML_INLINE_TAG_RE.sub("", (lm.group(1) or lm.group(2) or "")).strip()
+            if ltxt and (COMMIT_HASH_RE.match(ltxt) or _classify_inline_code_abuse(ltxt)):
+                stacked_md.append(lm.group(0))
+        bad_md_codes = []
+        for m in INLINE_CODE_RE.finditer(md_no_pre):
+            code_txt = m.group(2).strip()
+            reason = _classify_inline_code_abuse(code_txt)
+            if reason:
+                bad_md_codes.append((code_txt, reason))
+        for m in re.finditer(r"<code>([\s\S]*?)</code>", md_no_pre, flags=re.IGNORECASE):
+            code_txt = XML_INLINE_TAG_RE.sub("", m.group(1)).strip()
+            reason = _classify_inline_code_abuse(code_txt)
+            if reason:
+                bad_md_codes.append((code_txt, reason))
+        soft_warnings.extend(_format_inline_code_warnings(bad_md_codes, stacked_md, prefix=prefix))
+    soft_warnings.extend(fence_warnings)
     return hard_errors, soft_warnings

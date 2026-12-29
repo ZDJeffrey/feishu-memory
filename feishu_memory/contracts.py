@@ -93,11 +93,11 @@ XML_CONTRACT = {
     ],
     "gates": {
         "L0_hard": (
-            "XML syntax error, revision mismatch, native embeds (sheet/bitable/html5-block/synced/native whiteboard), "
-            "dropped <img>/<source> tokens (Counter multiset check), >750 logical lines (monotonic non-regression), "
-            "bloated table cell (>380 index / >650 tech chars or >8 index links; monotonic non-regression)."
+            "XML syntax error, revision/scope/heading mismatch, empty body or missing <title>, "
+            "native embeds (sheet/bitable/html5-block/synced/native whiteboard), dropped <img>/<source> tokens "
+            "(Counter multiset check), unrendered or malformed <latex> (bare $...$ / non-ASCII punctuation)."
         ),
-        "L1_soft": "disclaimers, text walls (4+ consecutive >110-char paragraphs without <b>), short heading fragments, >420 lines.",
+        "L1_soft": "collapsed single-line <pre> code blocks missing <br />, non-literal <code> abuse or <b><code>/<a><code> stacking.",
     },
 }
 
@@ -263,7 +263,7 @@ COMMANDS = {
   - --heading 与 --all 互斥且必须二选一；若草稿首行含匹配当前文档的 feishu-memory:v1 头，自动绑定基准 rev。
   - 自动剥离草稿注释、归一化多行 <pre> 为 <code>+<br />、抽离内联 Mermaid 并为未着色 subgraph 补双主题样式。
   - 严格拦截原生嵌入资源（sheet/bitable/html5-block/synced/原生画板）与 Counter 媒体 <img>/<source> 丢失。
-  - L0 硬拦截（语法/版本/资源/>750 行恶化/胖单元格恶化）中止写入；L1 软告警打印 [lint-warn] 后放行。
+  - L0 硬拦截（语法/版本/资源/未渲染公式）中止写入；L1 软告警（折叠代码块/非字面量 <code>）打印 [lint-warn] 后放行。
   - --dry-run 仅校验远端范围、版本、资源与门禁，不发写请求且不修改本地文件。
 """
         + EXIT_CODES_LINE
@@ -277,7 +277,7 @@ COMMANDS = {
         "epilog": """\
 行为契约：
   - --cells-json 必须是非空 JSON 字符串数组，支持行内 DocxXML（<a>、<b>、<code>、<span>、<br />）。
-  - 自动保护表内原生嵌入与既有 <img>/<source> 媒体，单元格超限按旧行基线做非恶化判定。
+  - 自动保护表内原生嵌入与既有 <img>/<source> 媒体，校验未渲染公式与非字面量 <code>。
   - 写入前校验本地缓存基准 revision_id（可用 --revision-id 或 --force-latest 覆盖）；成功后刷新单页缓存。
   - --dry-run 仅校验目标表、资源守恒与 L0/L1 门禁，不发远端写请求。
 """

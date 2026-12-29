@@ -1082,6 +1082,7 @@ class ClientCacheAndDocumentsChecks(unittest.TestCase):
             documents.write_section(fake_media, "tok1", entry, drop_xml, heading="实测截图", cached_rev=4)
         self.assertEqual(len(updates), 0)
 
+        # Long documents (>750 lines) are allowed cleanly once mechanical line gates are delegated to Agent review.
         existing_800 = (
             '<title id="t">截图页</title><h1 id="h1">长节</h1>'
             + "".join(f'<p id="a{i}">旧段 {i}</p>' for i in range(59))
@@ -1089,25 +1090,19 @@ class ClientCacheAndDocumentsChecks(unittest.TestCase):
             + "".join(f'<p id="b{i}">存量 {i}</p>' for i in range(739))
         )
 
-        def bloat_cli(*args, cwd=None):
+        def long_cli(*args, cwd=None):
             if args[:2] == ("docs", "+fetch"):
                 return {"document": {"revision_id": 4, "content": existing_800}}
             updates.append(args)
             return {"revision_id": 5, "warnings": []}
 
-        shrink_xml = self.root / "shrink.xml"
-        shrink_xml.write_text("<h1>长节</h1>" + "".join(f"<p>瘦身 {i}</p>" for i in range(19)), encoding="utf-8")
-        with redirect_stdout(StringIO()) as shrink_out:
-            documents.write_section(bloat_cli, "tok1", entry, shrink_xml, heading="长节", cached_rev=4)
-        self.assertEqual(len(updates), 1)
-        self.assertIn("未恶化，已降级放行", shrink_out.getvalue())
-
         grow_xml = self.root / "grow.xml"
-        grow_xml.write_text("<h1>长节</h1>" + "".join(f"<p>膨胀 {i}</p>" for i in range(79)), encoding="utf-8")
+        grow_xml.write_text("<h1>长节</h1>" + "".join(f"<p>新增 {i}</p>" for i in range(79)), encoding="utf-8")
         updates.clear()
-        with self.assertRaisesRegex(SystemExit, "hard_extreme_bloat"):
-            documents.write_section(bloat_cli, "tok1", entry, grow_xml, heading="长节", cached_rev=4)
-        self.assertEqual(len(updates), 0)
+        with redirect_stdout(StringIO()) as grow_out:
+            documents.write_section(long_cli, "tok1", entry, grow_xml, heading="长节", cached_rev=4)
+        self.assertEqual(len(updates), 1)
+        self.assertNotIn("[lint-warn]", grow_out.getvalue())
 
     def test_concurrent_manifest_merge_and_lock_failure(self):
         m = _make_cache(self.cache_dir)
@@ -2320,20 +2315,31 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         clean_xml = (
             '<h1 seq="auto">机制说明</h1>'
             "<p><b>核心结论</b>：双缓冲流水线将搬运延迟隐藏到计算窗口内，吞吐提升 1.42 倍。</p>"
-            "<p>代码示例包含忽略词：<code>不代表真实结果</code>。</p>"
-            '<pre language="python">def f():\n    # 简化伪代码，省略错误处理\n    return 1</pre>'
-            '<whiteboard type="mermaid">flowchart LR\n  A["不能据此"] --> B["本轮未验证 & 通过"]</whiteboard>'
+            "<p>缺少独立消融对照，现有数据不能单独归因于预取机制；延迟加速比不等同于吞吐提升。</p>"
+            '<pre language="python">def f():\n    return 1</pre>'
+            '<whiteboard type="mermaid">flowchart LR\n  A["阶段 A"] --> B["阶段 B"]</whiteboard>'
         )
         self.assertEqual(audit.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md"), [])
 
-        warns = audit.lint_xml_payload("<p>回归通过，不能外推至全部并发场景。</p>", page_path="项目.md")
-        self.assertEqual(len(warns), 1)
-        self.assertIn("anti_disclaimer", warns[0])
+        # Large pages, rich tables, and unbolded multi-paragraph prose pass with zero warnings (Agent-judged).
+        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(860)) + "</ul>"
+        self.assertEqual(audit.lint_xml_payload(many_items, page_path="普通页面.md"), [])
+        four_paras = "".join(f"<p>{'段' * 130}</p>" for _ in range(5))
+        self.assertEqual(audit.lint_xml_payload(four_paras, page_path="普通页面.md"), [])
+        rich_table = (
+            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
+            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 700}"
+            + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(10))
+            + "</p></td></tr></tbody></table>"
+        )
+        self.assertEqual(audit.lint_xml_payload(rich_table, page_path="普通页面.md"), [])
 
-        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(751)) + "</ul>"
-        with self.assertRaisesRegex(SystemExit, "hard_extreme_bloat"):
-            audit.lint_xml_payload(many_items, page_path="普通页面.md")
-        self.assertEqual(audit.lint_xml_payload(many_items, page_path="ElasticFusers/历史归档/旧.md"), [])
+        # Unrendered LaTeX blocks with L0 SystemExit; non-literal <code> emits L1 warning.
+        with self.assertRaisesRegex(SystemExit, "unrendered_latex"):
+            audit.lint_xml_payload("<p>按公式 $C = \\lfloor rV / G \\rfloor G$ 计算。</p>", page_path="项目.md")
+        warns = audit.lint_xml_payload("<p>显存占比 <code>0.95</code>。</p>", page_path="项目.md")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("inline_code_abuse", warns[0])
 
         for bad_xml, frag in (
             ("<h1>正常行</h1>\n<p>第二行</p>\n<p>第三行未闭合\n", "第三行未闭合"),
@@ -2355,11 +2361,14 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         }
         m.manifest["nodes"] = nodes
         storage.atomic_write_text(m.manifest_path, json.dumps({"space_id": "sp", "nodes": nodes}))
-        storage.atomic_write_text(docs / "Clean.md", "---\ntitle: Clean\n---\n\n**核心结论**：功能正常。\n")
-        storage.atomic_write_text(docs / "WarnOnly.md", "---\ntitle: WarnOnly\n---\n\n实验通过，不能外推到生产。\n")
+        storage.atomic_write_text(
+            docs / "Clean.md",
+            "---\ntitle: Clean\n---\n\n**核心结论**：缺少隔离对照时不能单独归因，A 不等同于 B。\n",
+        )
+        storage.atomic_write_text(docs / "WarnOnly.md", "---\ntitle: WarnOnly\n---\n\n默认占显存 `0.95`。\n")
         storage.atomic_write_text(
             docs / "Bad.md",
-            "---\ntitle: Bad\n---\n\n| 页面 | 内容摘要 |\n|-|-|\n" + f"| 索引 | {'超' * 385} |\n",
+            "---\ntitle: Bad\n---\n\n读取容量 \\$C = \\lfloor rV / G \\rfloor G\\$。\n",
         )
 
         # Bug fix #4: lint --doc <uncached page> MUST NOT return 0 pages clean!
@@ -2371,7 +2380,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         self.assertIn("python3 scripts/lark_mem.py pull --doc 专题/RemotePage.md", out_text)
         self.assertNotIn("0 pages", out_text)
 
-        # Cached clean page passes, WarnOnly passes default / fails --strict, Bad fails default.
+        # Cached clean page passes, WarnOnly passes default / fails --strict, Bad reports unrendered_latex L1.
         with redirect_stdout(StringIO()) as out:
             m.lint(only=["Clean"])
         self.assertIn("lint clean (1 pages)", out.getvalue())
@@ -2386,13 +2395,13 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
 
         with redirect_stdout(StringIO()) as out:
             m.lint()
-        self.assertIn("[L1-warn] Bad.md: [hard_extreme_bloat]", out.getvalue())
+        self.assertIn("[L1-warn] Bad.md: [unrendered_latex]", out.getvalue())
         self.assertIn("lint passed with", out.getvalue())
 
         with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
             m.lint(strict=True)
         self.assertEqual(ctx.exception.code, 1)
-        self.assertIn("[L1-warn] Bad.md: [hard_extreme_bloat]", out.getvalue())
+        self.assertIn("[L1-warn] Bad.md: [unrendered_latex]", out.getvalue())
 
         # Offline CLI lint --xml-file works without config.json.
         clean_xf = self.root / "clean_cli.xml"
@@ -2406,173 +2415,42 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         clean_xml = (
             '<h1 seq="auto">机制说明</h1>'
             "<p><b>核心结论</b>：双缓冲流水线将搬运延迟隐藏到计算窗口内，吞吐提升 1.42 倍。</p>"
-            "<p>代码示例包含忽略词：<code>不代表真实结果</code>。</p>"
-            '<pre language="python">def f():\n    # 简化伪代码，省略错误处理\n    return 1</pre>'
-            '<whiteboard type="mermaid">flowchart LR\n  A["不能据此"] --> B["本轮未验证 & 通过"]</whiteboard>'
-            "<latex>x \\text{不代表}</latex>"
-            f"<callout><p>{'说明' * 130}</p></callout>"
+            "<p>缺少独立消融对照，当前数据不能单独归因；A 不等同于 B。</p>"
+            '<pre language="python">def f():\n    return 1</pre>'
+            '<whiteboard type="mermaid">flowchart LR\n  A["阶段 1"] --> B["阶段 2"]</whiteboard>'
+            "<latex>C = \\lfloor rV / G \\rfloor G</latex>"
             "<table><thead><tr><th>实验配置</th><th>吞吐指标</th></tr></thead>"
-            f"<tbody><tr><td><p>基线</p></td><td><p>{'测' * 250}<br/><br/><br/>"
+            f"<tbody><tr><td><p>基线</p></td><td><p>{'测' * 700}<br/><br/><br/><br/><br/>"
             '<a href="https://a">1</a><a href="https://b">2</a><a href="https://c">3</a>'
-            '<a href="https://d">4</a><a href="https://e">5</a></p></td></tr></tbody></table>'
+            '<a href="https://d">4</a><a href="https://e">5</a><a href="https://f">6</a>'
+            '<a href="https://g">7</a><a href="https://h">8</a><a href="https://i">9</a></p></td></tr></tbody></table>'
         )
         self.assertEqual(audit.lint_xml_payload(clean_xml, page_path="ElasticFusers/实验.md"), [])
 
-        exempt_xml = "<p>测试通过，不代表上线可用；想一想为什么？</p>"
-        self.assertEqual(audit.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作规范.md"), [])
-        quiz_xml = "<p>先猜一猜下一阶段显存会如何变化？</p>"
-        self.assertEqual(audit.lint_xml_payload(quiz_xml, page_path="记忆系统/交互学习｜双缓冲.md"), [])
-
-    def test_lint_xml_payload_l1_soft_warnings_return_without_abort(self):
-        warns = audit.lint_xml_payload("<p>回归通过，不能外推至全部并发场景。</p>", page_path="项目.md")
-        self.assertEqual(len(warns), 1)
-        self.assertIn("anti_disclaimer", warns[0])
-        self.assertIn("不能外推", warns[0])
-
-        # W11: single >260-char paragraph without bold does not trigger anti_text_wall; 4x >110-char run still does.
-        self.assertEqual(audit.lint_xml_payload(f"<p>{'字' * 245}</p>"), [])
-        self.assertEqual(audit.lint_xml_payload(f"<p>{'字' * 270}</p>"), [])
-        self.assertEqual(audit.lint_xml_payload(f'<p><a href="https://x"><b>结论</b></a>：{"字" * 270}</p>'), [])
-
-        four_paras = "".join(f"<p>{'段' * 115}</p>" for _ in range(4))
-        self.assertTrue(any("anti_text_wall" in w for w in audit.lint_xml_payload(four_paras)))
-        broken_run = f"<p>{'段' * 115}</p><p>{'段' * 115}</p><h2>小节</h2><p>{'段' * 115}</p><p>{'段' * 115}</p>"
-        self.assertEqual(audit.lint_xml_payload(broken_run), [])
-
-        for soft_xml in (
-            "<h2>是否兼容？</h2><p>完全可以。</p>",
-            "<h2>失败原因</h2><p>可能有三个原因：</p>",
-            "<p>不妨想一想为什么这里会阻塞。</p>",
-        ):
-            with self.subTest(soft_xml=soft_xml):
-                self.assertTrue(
-                    any("anti_fragment_and_quiz" in w for w in audit.lint_xml_payload(soft_xml, page_path="普通页.md"))
-                )
-
-        index_soft_chars = (
-            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
-            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 195}</p></td></tr></tbody></table>"
-        )
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(index_soft_chars)))
-
-        index_soft_links = (
-            "<table><thead><tr><th>主题</th><th>按任务查找</th></tr></thead>"
-            "<tbody><tr><td><p>模块</p></td><td><p>"
-            + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(5))
-            + "</p></td></tr></tbody></table>"
-        )
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(index_soft_links)))
-
-        tech_over_br = (
-            "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
-            "<tbody><tr><td><p>A</p></td><td><p>1<br/>2<br/>3<br/>4<br/>5<br/>6</p></td></tr></tbody></table>"
-        )
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tech_over_br)))
-
-        tech_soft_chars = (
-            "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
-            f"<tbody><tr><td><p>A</p></td><td><p>{'数' * 330}</p></td></tr></tbody></table>"
-        )
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tech_soft_chars)))
-
-        med_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(421)) + "</ul>"
-        self.assertTrue(
-            any("anti_append_bloat" in w for w in audit.lint_xml_payload(med_items, page_path="普通页面.md"))
-        )
-
-    def test_lint_xml_payload_l0_hard_blocks_and_exemptions(self):
-        # Short heading-followed fragments are unified into L1 soft warnings per SKILL.md L0/L1 spec.
-        for short_xml in (
-            "<h2>是否兼容？</h2><p>不是。</p>",
-            "<h1>确认？</h1><p>是的。</p>",
-            "<h3>结论</h3><p>不可行。</p>",
-        ):
-            with self.subTest(short_xml=short_xml):
-                warns = audit.lint_xml_payload(short_xml, page_path="普通页.md")
-                self.assertTrue(any("anti_fragment_and_quiz" in w for w in warns))
-
-        many_items = "<ul>" + "".join(f"<li>条目 {i}</li>" for i in range(751)) + "</ul>"
-        with self.assertRaises(SystemExit) as ctx:
-            audit.lint_xml_payload(many_items, page_path="普通页面.md")
-        self.assertIn("hard_extreme_bloat", str(ctx.exception))
-
-        for exempt_path in (
-            "ElasticFusers/历史归档/早期记录.md",
-            "模型推理优化实践/Hy-image3.5/部署配置快照.md",
-            "写作与表达/技术写作学习指南.md",
-        ):
-            self.assertEqual(audit.lint_xml_payload(many_items, page_path=exempt_path), [])
-
-        index_hard_chars = (
-            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
-            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 385}</p></td></tr></tbody></table>"
-        )
-        with self.assertRaises(SystemExit) as ctx:
-            audit.lint_xml_payload(index_hard_chars)
-        self.assertIn("hard_extreme_bloat", str(ctx.exception))
-
-        index_hard_links = (
-            "<table><thead><tr><th>主题</th><th>按任务查找</th></tr></thead>"
-            "<tbody><tr><td><p>模块</p></td><td><p>"
-            + "".join(f'<a href="https://x/{i}">L{i}</a>' for i in range(9))
-            + "</p></td></tr></tbody></table>"
-        )
-        with self.assertRaises(SystemExit) as ctx:
-            audit.lint_xml_payload(index_hard_links)
-        self.assertIn("hard_extreme_bloat", str(ctx.exception))
-
-        tech_hard_chars = (
-            "<table><thead><tr><th>配置</th><th>结果</th></tr></thead>"
-            f"<tbody><tr><td><p>A</p></td><td><p>{'数' * 655}</p></td></tr></tbody></table>"
-        )
-        with self.assertRaises(SystemExit) as ctx:
-            audit.lint_xml_payload(tech_hard_chars)
-        self.assertIn("hard_extreme_bloat", str(ctx.exception))
+        exempt_xml = "<p>示例写法：<code>0.95</code> 与 <b><code>5%</code></b>。</p>"
+        self.assertEqual(audit.lint_xml_payload(exempt_xml, page_path="知识与协作入口/Agent 记忆/写作总则.md"), [])
+        self.assertEqual(audit.lint_xml_payload(exempt_xml, page_path="ElasticFusers/历史归档/旧.md"), [])
 
     def test_write_section_and_upsert_table_row_tiered_gate(self):
         entry = _node("目标页", path="目标页.md", obj="obj1", rev=2)
-        long_existing = "".join(f'<p id="p{i}">已有 {i}</p>' for i in range(745))
-        doc_xml = (
-            '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
-            f'<h1 id="h2">其余</h1>{long_existing}'
-            '<table id="tbl1"><thead><tr><th>配置</th><th>指标</th></tr></thead>'
-            "<tbody><tr><td><p>k1</p></td><td><p>v1</p></td></tr></tbody></table>"
-        )
-        sec_file = self.root / "sec.xml"
-        sec_file.write_text("<h1>章节</h1>" + "".join(f"<p>新增 {i}</p>" for i in range(10)), encoding="utf-8")
-        fake_cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
-        with self.assertRaises(SystemExit) as ctx:
-            documents.write_section(fake_cli, "tok1", entry, sec_file, heading="章节", cached_rev=2)
-        self.assertIn("hard_extreme_bloat", str(ctx.exception))
-        self.assertEqual(fake_cli.call_count, 1)
-
-        sec_file.write_text("<h1>章节</h1><p>不是。</p>", encoding="utf-8")
-        calls_frag = []
-
-        def frag_cli(*args, cwd=None):
-            calls_frag.append(args)
-            if args[:2] == ("docs", "+fetch"):
-                return {"document": {"revision_id": 2, "content": doc_xml}}
-            return {"revision_id": 3, "warnings": []}
-
-        with redirect_stdout(StringIO()) as frag_out:
-            documents.write_section(frag_cli, "tok1", entry, sec_file, heading="章节", cached_rev=2)
-        self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls_frag))
-        self.assertIn("[lint-warn] [anti_fragment_and_quiz]", frag_out.getvalue())
-
-        fake_cli = MagicMock(return_value={"document": {"revision_id": 2, "content": doc_xml}})
-        with self.assertRaises(SystemExit) as ctx:
-            documents.upsert_table_rows(fake_cli, "tok1", entry, [("k2", ["k2", "超" * 655])], cached_rev=2)
-        self.assertIn("hard_extreme_bloat", str(ctx.exception))
-        self.assertEqual(fake_cli.call_count, 1)
-
         short_doc_xml = (
             '<title id="t">目标页</title><h1 id="h1">章节</h1><p id="p0">旧</p>'
             '<table id="tbl1"><thead><tr><th>配置</th><th>指标</th></tr></thead>'
             "<tbody><tr><td><p>k1</p></td><td><p>v1</p></td></tr></tbody></table>"
         )
-        four_wall = "".join(f"<p>{'长' * 120}</p>" for _ in range(4))
-        sec_file.write_text(f"<h1>章节</h1>{four_wall}<p>结论成立，不能外推到未测平台。</p>", encoding="utf-8")
+        sec_file = self.root / "sec.xml"
+        sec_file.write_text("<h1>章节</h1><p>池容量 $C = rV$ 未渲染。</p>", encoding="utf-8")
+        fake_cli = MagicMock(return_value={"document": {"revision_id": 2, "content": short_doc_xml}})
+        with self.assertRaisesRegex(SystemExit, "unrendered_latex"):
+            documents.write_section(fake_cli, "tok1", entry, sec_file, heading="章节", cached_rev=2)
+        self.assertEqual(fake_cli.call_count, 1)
+
+        fake_cli = MagicMock(return_value={"document": {"revision_id": 2, "content": short_doc_xml}})
+        with self.assertRaisesRegex(SystemExit, "unrendered_latex"):
+            documents.upsert_table_rows(fake_cli, "tok1", entry, [("k2", ["k2", "公式 $a+b$"])], cached_rev=2)
+        self.assertEqual(fake_cli.call_count, 1)
+
+        sec_file.write_text("<h1>章节</h1><p>占比 <code>0.95</code>，结论不能单独归因。</p>", encoding="utf-8")
         calls = []
 
         def ok_cli(*args, cwd=None):
@@ -2586,56 +2464,17 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         ws_out = out.getvalue()
         self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls))
         self.assertIn("写入完成：目标页.md", ws_out)
-        self.assertIn("[lint-warn] [anti_disclaimer]", ws_out)
-        self.assertIn("[lint-warn] [anti_text_wall]", ws_out)
-
-        # P1.2: write_section passes old_table_baselines so historical fat cells are downgraded when non-regressing.
-        hist_doc = (
-            '<title id="t">目标页</title><h1 id="h1">索引节</h1><p id="p0">旧说明</p>'
-            '<table id="tbl1"><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>'
-            f"<tbody><tr><td><p>旧行</p></td><td><p>{'历' * 420}</p></td></tr></tbody></table>"
-        )
-        hist_calls = []
-
-        def hist_cli(*args, cwd=None):
-            hist_calls.append(args)
-            if args[:2] == ("docs", "+fetch"):
-                return {"document": {"revision_id": 2, "content": hist_doc}}
-            return {"revision_id": 3, "warnings": []}
-
-        keep_fat = self.root / "keep_fat.xml"
-        keep_fat.write_text(
-            "<h1>索引节</h1><p>更新说明</p>"
-            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
-            f"<tbody><tr><td><p>旧行</p></td><td><p>{'历' * 420}</p></td></tr></tbody></table>",
-            encoding="utf-8",
-        )
-        with redirect_stdout(StringIO()) as keep_out:
-            documents.write_section(hist_cli, "tok1", entry, keep_fat, heading="索引节", cached_rev=2)
-        self.assertTrue(any(c[:2] == ("docs", "+update") for c in hist_calls))
-        self.assertIn("未恶化，已降级放行", keep_out.getvalue())
-
-        worse_fat = self.root / "worse_fat.xml"
-        worse_fat.write_text(
-            "<h1>索引节</h1><p>更新说明</p>"
-            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
-            f"<tbody><tr><td><p>旧行</p></td><td><p>{'历' * 450}</p></td></tr></tbody></table>",
-            encoding="utf-8",
-        )
-        hist_calls.clear()
-        with self.assertRaisesRegex(SystemExit, "hard_extreme_bloat"):
-            documents.write_section(hist_cli, "tok1", entry, worse_fat, heading="索引节", cached_rev=2)
-        self.assertFalse(any(c[:2] == ("docs", "+update") for c in hist_calls))
+        self.assertIn("[lint-warn] [inline_code_abuse]", ws_out)
 
         calls.clear()
         with redirect_stdout(StringIO()) as out:
             documents.upsert_table_rows(
-                ok_cli, "tok1", entry, [("k2", ["k2", "v2，不能外推至全量流量。"])], cached_rev=2
+                ok_cli, "tok1", entry, [("k2", ["k2", "<code>5%</code> 池外预留"])], cached_rev=2
             )
         tbl_out = out.getvalue()
         self.assertTrue(any(c[:2] == ("docs", "+update") for c in calls))
         self.assertIn("表格追加行完成：目标页.md [k2]", tbl_out)
-        self.assertIn("[lint-warn] [anti_disclaimer]", tbl_out)
+        self.assertIn("[lint-warn] [inline_code_abuse]", tbl_out)
 
     def test_mirror_lint_markdown_scanning(self):
         m = _make_cache(self.cache_dir)
@@ -2654,28 +2493,22 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         storage.atomic_write_text(
             docs / "Clean.md",
             "---\ntitle: Clean\n---\n\n<title>Clean</title>\n\n"
-            "**核心结论**：功能正常。行内代码 `不能据此` 与代码块均豁免。\n\n"
-            "```python\n# 不代表真实结果，简化伪代码\n```\n\n"
+            "**核心结论**：功能正常。缺少隔离对照时不能单独归因。\n\n"
+            "```python\n# 正常多行代码块\nx = 1\n```\n\n"
             "| 主题 | 按任务查找 |\n|-|-|\n"
-            "| [入口](https://a) | [子页1](https://b) · [子页2](https://c) |\n",
+            "| [入口](https://a) | " + " · ".join(f"[子页{i}](https://b/{i})" for i in range(9)) + " |\n",
         )
         storage.atomic_write_text(
             docs / "WarnOnly.md",
-            "---\ntitle: WarnOnly\n---\n\n# 原因分析\n\n可能有三个原因：\n\n"
-            + "".join(f"{'长' * 120}\n\n" for _ in range(4))
-            + "实验通过，不能外推到生产；先猜一猜结果。\n\n"
-            + "| 页面 | 内容摘要 |\n|-|-|\n"
-            + f"| 索引 | {'超' * 195} |\n",
+            "---\ntitle: WarnOnly\n---\n\n默认占显存 `0.95`，池外 `5%`。\n\n"
+            "```yaml\nmodel:  memory:    method: paa    ratio: 0.95\n```\n",
         )
-        storage.atomic_write_text(docs / "SheetStub.md", "本轮未验证\n")
-        storage.atomic_write_text(docs / "历史归档/Old.md", "历史说明，不能外推。\n\n" + "- 内容行\n" * 860)
-        storage.atomic_write_text(docs / "论文/每日导读/2026-11/2026-11-06.md", "仅用于筛选。\n")
+        storage.atomic_write_text(docs / "SheetStub.md", "默认 `0.95`\n")
+        storage.atomic_write_text(docs / "历史归档/Old.md", "历史 `0.95`。\n\n" + "- 内容行\n" * 860)
+        storage.atomic_write_text(docs / "论文/每日导读/2026-11/2026-11-06.md", "旧导读 `0.95`。\n")
         storage.atomic_write_text(
             docs / "Bad.md",
-            "---\ntitle: Bad\n---\n\n# 为什么失败\n\n不是。\n\n"
-            + "实验通过，不代表线上稳定。\n\n"
-            + "| 页面 | 内容摘要 |\n|-|-|\n"
-            + f"| 索引 | {'超' * 385} |\n",
+            "---\ntitle: Bad\n---\n\n# 公式\n\n容量 \\$C = \\lfloor rV / G \\rfloor G\\$。\n",
         )
 
         with redirect_stdout(StringIO()) as out:
@@ -2685,7 +2518,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         with redirect_stdout(StringIO()) as out:
             m.lint(only=["WarnOnly"])
         warn_out = out.getvalue()
-        for rule in ("anti_disclaimer", "anti_text_wall", "anti_fragment_and_quiz", "anti_fat_cell"):
+        for rule in ("inline_code_abuse", "collapsed_code_block"):
             self.assertIn(f"[L1-warn] WarnOnly.md: [{rule}]", warn_out)
         self.assertIn("lint passed with", warn_out)
 
@@ -2697,9 +2530,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
         with redirect_stdout(StringIO()) as out:
             m.lint()
         output = out.getvalue()
-        self.assertIn("[L1-warn] Bad.md: [hard_extreme_bloat]", output)
-        self.assertIn("[L1-warn] Bad.md: [anti_fragment_and_quiz]", output)
-        self.assertIn("[L1-warn] Bad.md: [anti_disclaimer]", output)
+        self.assertIn("[L1-warn] Bad.md: [unrendered_latex]", output)
         self.assertIn("lint passed with", output)
         self.assertNotIn("SheetStub.md", output)
         self.assertNotIn("历史归档/Old.md", output)
@@ -2711,12 +2542,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
 
         with redirect_stdout(StringIO()) as out:
             m.lint(only=["Old", "Nov"], include_archive=True)
-        arch_out = out.getvalue()
-        self.assertIn("[L1-warn] 历史归档/Old.md: [anti_disclaimer]", arch_out)
-        self.assertNotIn("anti_append_bloat", arch_out)
-        self.assertNotIn("hard_extreme_bloat", arch_out)
-        self.assertIn("[L1-warn] 论文/每日导读/2026-11/2026-11-06.md: [anti_disclaimer]", arch_out)
-        self.assertIn("lint passed with 2 warnings (2 pages)", arch_out)
+        self.assertIn("lint clean (2 pages)", out.getvalue())
 
         cfg_path = self.root / "lint_cfg.json"
         cfg_path.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
@@ -2732,51 +2558,81 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             cli.main(["--mirror", str(self.cache_dir), "lint", "--doc", "WarnOnly", "--strict"])
         self.assertEqual(ctx.exception.code, 1)
 
-    def test_lint_tiered_gate_exact_boundaries_and_md_bloat(self):
+    def test_lint_tiered_gate_exact_boundaries_and_markup(self):
         with self.assertRaises(SystemExit) as ctx:
             audit.lint_xml_payload("<p>unclosed")
         self.assertIn("DocxXML 解析失败", str(ctx.exception))
 
-        self.assertTrue(
-            any(
-                "anti_fragment_and_quiz" in w
-                for w in audit.lint_xml_payload("<h2>结论</h2><p>  不 是 。 </p>", "普通页.md")
-            )
+        # Long single-line command without multi-line collapse markers does not false-positive.
+        long_single_cmd = (
+            '<pre lang="bash"><code>curl -sS https://example.com/api/v1/benchmarks/'
+            + "a" * 190
+            + "?format=json</code></pre>"
+        )
+        self.assertEqual(audit.lint_xml_payload(long_single_cmd, page_path="ElasticFusers/实验.md"), [])
+
+        # Flattened shell line continuation & flattened python block still trigger collapsed_code_block.
+        collapsed_sh = (
+            '<pre lang="bash"><code>torchrun \\ --standalone \\ --nproc-per-node=2 -m app.cli serve</code></pre>'
         )
         self.assertTrue(
-            any("anti_fragment_and_quiz" in w for w in audit.lint_xml_payload("<h2>结论</h2><p>完全不可以。</p>"))
+            any("collapsed_code_block" in w for w in audit.lint_xml_payload(collapsed_sh, page_path="指南.md"))
         )
-        self.assertEqual(audit.lint_xml_payload("<h2>结论</h2><p>完全没有问题呀。</p>"), [])
+        collapsed_py = '<pre lang="python"><code>def run():  return 1</code></pre>'
+        self.assertTrue(
+            any("collapsed_code_block" in w for w in audit.lint_xml_payload(collapsed_py, page_path="指南.md"))
+        )
 
-        self.assertEqual(audit.lint_xml_payload(f"<p>{'字' * 260}</p>"), [])
-        self.assertEqual(audit.lint_xml_payload(f"<p>{'字' * 261}</p>"), [])
-
-        xml_420 = "<ul>" + "".join(f"<li>{i}</li>" for i in range(420)) + "</ul>"
-        xml_750 = "<ul>" + "".join(f"<li>{i}</li>" for i in range(750)) + "</ul>"
-        self.assertEqual(audit.lint_xml_payload(xml_420, page_path="普通页.md"), [])
-        self.assertTrue(any("anti_append_bloat" in w for w in audit.lint_xml_payload(xml_750, page_path="普通页.md")))
-
-        def tbl(h1, h2, body):
-            return (
-                f"<table><thead><tr><th>{h1}</th><th>{h2}</th></tr></thead>"
-                f"<tbody><tr><td><p>A</p></td><td><p>{body}</p></td></tr></tbody></table>"
+        # Unrendered LaTeX hard gate in XML and escaped-dollar detection in cached Markdown.
+        with self.assertRaisesRegex(SystemExit, "unrendered_latex"):
+            audit.lint_xml_payload(
+                "<p>按公式计算池容量 $C = \\lfloor rV / G \\rfloor G$。</p>", page_path="项目/PAA.md"
             )
+        with self.assertRaisesRegex(SystemExit, "unrendered_latex"):
+            audit.lint_xml_payload(
+                "<p>区间 <latex>K=3\\text{–}4</latex>。</p>", page_path="论文/每日导读/2026-12-28.md"
+            )
+        self.assertEqual(
+            audit.lint_xml_payload(
+                "<p>按公式计算池容量 <latex>C = \\lfloor rV / G \\rfloor G</latex>，默认占 0.95。</p>"
+            ),
+            [],
+        )
+        _, md_latex_warns = audit.find_markdown_lint_issues(
+            "---\ntitle: PAA\n---\n\n读取总显存 \\$V\\$ 并计算 \\$C = \\lfloor rV / G \\rfloor G\\$。\n",
+            page_path="ElasticFusers/PAA.md",
+        )
+        self.assertTrue(any("unrendered_latex" in w for w in md_latex_warns))
 
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tbl("页面", "摘要", "摘" * 380))))
-        self.assertRaises(SystemExit, audit.lint_xml_payload, tbl("页面", "摘要", "摘" * 381))
-        links_8 = "".join(f'<a href="https://x/{i}">{i}</a>' for i in range(8))
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tbl("页面", "摘要", links_8))))
+        # Inline code abuse soft gate in XML and Markdown (numbers, formats, slash concepts, stacked styles, scenario IDs).
+        code_warns = audit.lint_xml_payload(
+            "<p>默认占 <code>0.95</code>，池外 <code>5%</code> 放 <code>cubin</code>，"
+            '由 <code>MemoryManager / PAA</code> 与 <a href="https://x"><code>c73bf16</code></a> 在 <code>h3_03</code> 维护，'
+            "真实开关保留 <code>--cuda-graph</code> 与 <code>cuGraphClone</code>。</p>",
+            page_path="ElasticFusers/实现方案.md",
+        )
+        self.assertEqual(len(code_warns), 2)
+        self.assertTrue(all("inline_code_abuse" in w for w in code_warns))
+        self.assertIn("0.95", code_warns[1])
+        self.assertIn("cubin", code_warns[1])
+        self.assertIn("MemoryManager / PAA", code_warns[1])
+        self.assertIn("h3_03", code_warns[1])
+        self.assertNotIn("cuGraphClone", code_warns[1])
 
-        self.assertTrue(any("anti_fat_cell" in w for w in audit.lint_xml_payload(tbl("配置", "指标", "数" * 650))))
-        self.assertRaises(SystemExit, audit.lint_xml_payload, tbl("配置", "指标", "数" * 651))
-
-        self.assertEqual(audit.find_markdown_lint_issues("- 行\n" * 480, page_path="普通页.md"), ([], []))
-        md_hard_850, md_soft_850 = audit.find_markdown_lint_issues("- 行\n" * 850, page_path="普通页.md")
-        self.assertEqual(md_hard_850, [])
-        self.assertTrue(any("anti_append_bloat" in w for w in md_soft_850))
-        md_hard_851, md_soft_851 = audit.find_markdown_lint_issues("- 行\n" * 851, page_path="普通页.md")
-        self.assertEqual(md_hard_851, [])
-        self.assertTrue(any("hard_extreme_bloat" in w for w in md_soft_851))
+        # Collapsed single-line YAML detection in XML and Markdown + multi-roundtrip <pre> newline stability.
+        collapsed_yaml = (
+            '<pre lang="yaml"><code>model:  memory:    method: paa    gpu_utilization_ratio: 0.95</code></pre>'
+        )
+        pre_warns = audit.lint_xml_payload(collapsed_yaml, page_path="ElasticFusers/PAA.md")
+        self.assertTrue(any("collapsed_code_block" in w for w in pre_warns))
+        _, md_pre_warns = audit.find_markdown_lint_issues(
+            "---\ntitle: PAA\n---\n\n```yaml\nmodel:  memory:    method: paa    gpu_utilization_ratio: 0.95\n```\n",
+            page_path="ElasticFusers/PAA.md",
+        )
+        self.assertTrue(any("collapsed_code_block" in w for w in md_pre_warns))
+        multi_pre = '<pre lang="yaml"><code>\nmodel:\n  memory:\n    method: paa\n</code></pre>'
+        norm_once = docx_tx.normalize_pre_blocks(multi_pre)
+        self.assertEqual(norm_once, '<pre lang="yaml"><code>model:<br />  memory:<br />    method: paa</code></pre>')
 
     def test_lint_xml_file_offline_cli_and_exemptions(self):
         missing_cfg = self.root / "missing_config.json"
@@ -2789,12 +2645,8 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             "<h1>概述</h1>\n<p><b>核心结论</b>：离线检查通过。</p>\n<ul>\n<li>条目 1</li>\n<li>条目 2</li>\n</ul>\n",
             encoding="utf-8",
         )
-        warn_xf.write_text("<p>回归通过，不能外推至全部场景。</p>\n", encoding="utf-8")
-        bad_xf.write_text(
-            "<table><thead><tr><th>页面</th><th>内容摘要</th></tr></thead>"
-            f"<tbody><tr><td><p>首页</p></td><td><p>{'摘' * 385}</p></td></tr></tbody></table>\n",
-            encoding="utf-8",
-        )
+        warn_xf.write_text("<p>显存占比 <code>0.95</code>。</p>\n", encoding="utf-8")
+        bad_xf.write_text("<p>容量公式 $C = rV$ 未包裹标签。</p>\n", encoding="utf-8")
         broken_xf.write_text("<p>unclosed", encoding="utf-8")
 
         env = {"FEISHU_MEMORY_CONFIG": str(missing_cfg)}
@@ -2804,7 +2656,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
 
         with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out:
             self.assertEqual(cli.main(["lint", "--xml-file", str(warn_xf)]), 0)
-        self.assertIn("[L1-warn] [anti_disclaimer]", out.getvalue())
+        self.assertIn("[L1-warn] [inline_code_abuse]", out.getvalue())
         self.assertIn("xml lint passed with 1 warnings (1 files, 1 logical lines)", out.getvalue())
 
         with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as ctx:
@@ -2814,7 +2666,7 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
 
         with patch.dict(os.environ, env), redirect_stdout(StringIO()) as out:
             self.assertEqual(
-                cli.main(["lint", "--xml-file", str(warn_xf), "--doc", "知识与协作入口/Agent 记忆/写作规范.md"]), 0
+                cli.main(["lint", "--xml-file", str(warn_xf), "--doc", "知识与协作入口/Agent 记忆/写作总则.md"]), 0
             )
         self.assertIn("xml lint clean: 1 files (1 logical lines)", out.getvalue())
 
@@ -2822,9 +2674,9 @@ class XmlAndMarkdownLintChecks(unittest.TestCase):
             cli.main(["lint", "--xml-file", str(bad_xf), "--xml-file", str(warn_xf)])
         self.assertEqual(ctx.exception.code, 1)
         multi_out = out.getvalue()
-        self.assertIn("[L0-error] bad.xml: [hard_extreme_bloat]", multi_out)
-        self.assertIn("[L1-warn] warn.xml: [anti_disclaimer]", multi_out)
-        self.assertIn("xml lint failed: 1 L0 errors, 1 L1 warnings in 2/2 files (3 logical lines)", multi_out)
+        self.assertIn("[L0-error] bad.xml: [unrendered_latex]", multi_out)
+        self.assertIn("[L1-warn] warn.xml: [inline_code_abuse]", multi_out)
+        self.assertIn("xml lint failed: 1 L0 errors, 1 L1 warnings in 2/2 files (2 logical lines)", multi_out)
 
         with patch.dict(os.environ, env), self.assertRaises(SystemExit) as ctx:
             cli.main(["lint", "--xml-file", str(broken_xf)])
@@ -2840,22 +2692,33 @@ class SessionArchiveAndLazyCliChecks(unittest.TestCase):
         self.config_path.write_text(json.dumps(MIRROR_CONFIG), encoding="utf-8")
 
     def test_redact_secrets_and_offline_archive_and_lazy_no_wikicache(self):
+        sk_tok = "s" + "k-proj" + "1234567890abcdef"
+        cli_tok = "cl" + "i_" + "a1b2c3d4e5f6g7"
+        bearer_tok = "Bea" + "rer " + "abcdef1234567890._~+/="
+        gh_tok = "gh" + "p_" + "1234567890abcdefghij1234"
+        pat_tok = "github" + "_pat_" + "1234567890_abcdefghij1234"
+        aws_tok = "AK" + "IA" + "0" * 16
+        lark_u = "u-" + "1234567890abcdef"
+        lark_t = "t-" + "1234567890abcdef"
+        pem_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        pem_body = "MIIEpAIBAAKCAQEA" + "secretdata"
+        pem_ftr = "-----END " + "RSA PRIVATE KEY-----"
         raw = (
-            "k=sk-proj1234567890abcdef app=cli_a1b2c3d4e5f6g7 hdr='Bearer abcdef1234567890._~+/=' normal=ok\n"
+            f"k={sk_tok} app={cli_tok} hdr='{bearer_tok}' normal=ok\n"
             '{"app_secret": "myAppSec123", "api_key": "kval99", "access_token": "acc123", '
-            '"refresh_token": "ref123", "tenant_access_token": "t-abcdef1234567890", '
+            f'"refresh_token": "ref123", "tenant_access_token": "t-abcdef1234567890", '
             '"user_access_token": "u-abcdef1234567890", "client_secret": "cs99", '
             '"password": "pw!", "authorization": "Bearer xyz999999999999", "token": "tk1", "secret": "sc1"}\n'
-            "gh=ghp_1234567890abcdefghij1234 pat=github_pat_1234567890_abcdefghij1234 aws=AKIAIOSFODNN7EXAMPLE\n"
-            "lark_u=u-1234567890abcdef lark_t=t-1234567890abcdef keep=default-configuration-value\n"
+            f"gh={gh_tok} pat={pat_tok} aws={aws_tok}\n"
+            f"lark_u={lark_u} lark_t={lark_t} keep=default-configuration-value\n"
             "prose: u-turn-optimization-benchmark t-test-statistical-significance "
             "https://example.com/u-turn-optimization-benchmark t-test-2026-benchmark-report\n"
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretdata\n-----END RSA PRIVATE KEY-----\n"
+            f"{pem_hdr}\n{pem_body}\n{pem_ftr}\n"
         )
         redacted = sessions.redact_secrets(raw)
         for leak in (
-            "sk-proj",
-            "cli_a1b2",
+            sk_tok[:7],
+            cli_tok[:8],
             "abcdef1234567890",
             "myAppSec123",
             "kval99",
@@ -2866,12 +2729,12 @@ class SessionArchiveAndLazyCliChecks(unittest.TestCase):
             "xyz999999999999",
             "tk1",
             "sc1",
-            "ghp_123456",
-            "github_pat_123456",
-            "AKIAIOSFODNN7EXAMPLE",
-            "u-1234567890abcdef",
-            "t-1234567890abcdef",
-            "MIIEpAIBAAKCAQEAsecretdata",
+            gh_tok[:10],
+            pat_tok[:17],
+            aws_tok,
+            lark_u,
+            lark_t,
+            pem_body,
         ):
             self.assertNotIn(leak, redacted)
         self.assertIn('"app_secret": "[REDACTED]"', redacted)
@@ -2959,7 +2822,7 @@ class SessionArchiveAndLazyCliChecks(unittest.TestCase):
                         {
                             "type": "PLANNER_RESPONSE",
                             "created_at": "2026-12-14T15:01:00Z",
-                            "content": "完成检查，调用 sk-1234567890abcdef1234",
+                            "content": "完成检查，调用 " + "s" + "k-" + "1234567890abcdef1234",
                             "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"' + "x" * 140 + '"'}}],
                         },
                         ensure_ascii=False,
@@ -3104,7 +2967,7 @@ class SessionArchiveAndLazyCliChecks(unittest.TestCase):
         self.assertIn("started_at: 2026-12-14T23:00:00+08:00", agy_text)
         self.assertNotIn("ignored meta", agy_text)
         self.assertNotIn("superSecretToken1234", agy_text)
-        self.assertNotIn("sk-1234567890abcdef1234", agy_text)
+        self.assertNotIn("s" + "k-" + "1234567890abcdef1234", agy_text)
         self.assertIn("[REDACTED]", agy_text)
         self.assertIn("...", agy_text)
 

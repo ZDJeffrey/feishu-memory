@@ -11,7 +11,7 @@
 | 切换模型会改变哪些地址的归属？ | [固定物理池与前缀滑动](../assets/paa-arena-sliding.html) 共用一条地址轴，可点选任一行或逐步切换 | 比较 T2、T3 的只读边界和 T4 收回的尾部，确认物理映射始终不变 |
 | 搬运中有多少时间暴露给计算流？ | [多流瀑布图](../assets/trace-waterfall.html) 对齐各流，切换关键路径下划线，点选、悬停或从列表选取 Span | 以显式等待区间的并集计时，区分教学刻度与独立实测锚点 |
 | 选中的 Token 一样多，为什么还在等待？ | [稀疏 KV 取页](../assets/sparse-kv.html) 对照位置分布与预取次序 | 跟踪 Token 到页的映射、在途页和最后一个缺页。解释错误预取如何占用链路，分开搬运量与等待时间。 |
-| 我能把这个规律用到新情形吗？ | [自测卡](../assets/learning.html) 先预测，按需提示，提交后给出解释，再换条件验证。只重练错题 | 每个错误选项对应具体误解。解释指出遗漏了哪个依赖、分母或前提。成绩只属于本次打开的页面 |
+| 我能把这个规律用到新情形吗？ | [自测卡](../assets/learning.html)（仅独立练习场景，非技术文稿正文）先预测，按需提示，提交后给出解释，再换条件验证 | 每个错误选项对应具体误解。解释指出遗漏了哪个依赖、分母或前提。成绩只属于本次打开的页面 |
 
 ### 流程演示
 
@@ -78,14 +78,14 @@ python3 scripts/html5_check.py --browser /tmp/widget.html --grid-out /tmp/widget
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
-静态层逐文件检查 HTML5 文档骨架与 3 项必选 meta、离线资源与网络调用、宿主接口残留、暗色媒体查询或 `color-mix()`、内嵌 JSON 及原始 `</script` 风险、字面量 `getElementById` 引用及文件大小（`< 1,000,000` 字节；常规组件 `< 100 KB` 直接放行）。`--browser` 模式通过进程内临时同源服务并发调用无头 Chrome，在 `960px` 与 `360px` 亮暗四态下等待字体就绪并遍历最多 8 个离散交互态，检查运行时异常、横向溢出、`overflow: hidden/clip` 静默文本裁切、SVG `<text>` 越框与碰撞及双主题合成 WCAG 对比度，通过后输出定量回执 `OK <path> (<bytes> bytes) [PASS sha256=<12hex> states=<N> overflow=0 clip=0 svg_overlap=0 min_contrast(L=<x.xx>,D=<y.yy>)]`；传 `--grid-out` 时重载回干净初始态并按实际高度裁切输出单张 `≤1280px` 四宫格验收图。
+静态层逐文件检查 HTML5 文档骨架与 3 项必选 meta、离线资源与网络调用、宿主接口残留、暗色媒体查询或 `color-mix()`、内嵌 JSON 及原始 `</script` 风险、字面量 `getElementById` 引用及飞书单块平台上限（`< 1,000,000` 字节）。`--browser` 模式通过进程内临时同源服务并发调用无头 Chrome，在 `960px` 与 `360px` 亮暗四态下等待字体就绪并遍历交互态，检查运行时异常、横向溢出、`overflow: hidden/clip` 静默文本裁切、SVG `<text>` 越框与碰撞及双主题合成 WCAG 对比度，通过后输出定量回执 `OK <path> (<bytes> bytes) [PASS sha256=<12hex> states=<N> overflow=0 clip=0 svg_overlap=0 min_contrast(L=<x.xx>,D=<y.yy>)]`；`--grid-out` 仅作人工按需视觉排障可选参数。
 
-分级判定：L0 错误（静态语法/外链/宿主残留/越限字节、运行时异常、溢出、静默裁切、SVG 越框碰撞等）返回退出码 `1`；L1 告警默认放行返回 `0`，加 `--strict` 严格验收时一并返回 `1`。`--json` 输出含 `path`、`bytes`、`errors`、`browser` 与 `receipt` 的结构化诊断。
+分级判定：L0 错误（静态语法/外链/宿主残留/超 1 MB 载荷、运行时异常）返回退出码 `1`；L1 告警（横向溢出、静默裁切、SVG 越框碰撞、对比度不足等）默认放行返回 `0`，加 `--strict` 严格验收时一并返回 `1`。`--json` 输出含 `path`、`bytes`、`errors`、`browser` 与 `receipt` 的结构化诊断。
 
-## 在飞书中制作与维护（L1/L2 低 Token 快路径与单图停机规则）
+## 在飞书中制作与维护（L1/L2 快路径与源码直审免截图）
 
 1. **优先走 L1 数据填充与 L2 标准壳层扩展**：多流时间线/阶段瀑布优先复制 `assets/trace-waterfall.html` 仅替换 `<script id="trace-data">` JSON（L1 快路径）；定制状态机复制 `assets/widget-shell.html` 填入业务 DOM 与纯函数状态推演（L2 快路径），模型与角色路由见 [Agent 协作](agent-collaboration.md) 与 `Agent 记忆/模型能力与任务分配.md`。首稿落盘 `/tmp/*.html` 后用 `edit_file` 局部修补；JSON 将 `<` 转义为 `\u003c`，外部文本通过 `textContent` 挂载。
 2. 单文件包含 CSS、JS 和必要数据，声明 `use-iframe=true`、`html-box-height-mode=auto` 和描述性 `description`，不依赖宿主 DOM、远程资源、网络、持久化、剪贴板或账户凭据。
-3. **单次成像停机与跨 Agent 回执复用**：① L1 纯数据模板填板在 `python3 scripts/html5_check.py --browser /tmp/widget.html` 输出 `PASS sha256=...` 回执后 0 次截图直接交付；② 新建 L2 自定义交互组件在 `html5_check.py --browser` 全绿后最多看 1 张 `/tmp/widget_grid.png` 终态四宫格合图确认视觉语义，后续非布局微调复检通过不再重复截图；③ 子 Agent 已返回匹配当前文件 `sha256` 的 `PASS` 回执时，主 Agent 直接采信，将 `docs +update block_replace`、`pull` 与 `lint` 归并入 `lark_mem.py batch` 写回。
+3. **确定性回执与源码直审免截图**：① 交互组件统一经 `python3 scripts/html5_check.py --browser --strict /tmp/widget.html` 取得 `PASS sha256=...` 定量回执；② 语义与防过载核验由 `通读审阅` 直读 HTML5 源码完成，不要求截图预览；③ 子 Agent 已返回匹配当前文件 `sha256` 的 `PASS` 回执时，主 Agent 直接采信，将 `docs +update block_replace`、`pull` 与 `lint` 归并入 `lark_mem.py batch` 写回。
 4. 用 `docs +fetch --detail full` 获取 `data-ref` 并在 `document.reference_map["html5-block"]` 中核对实际资源映射，更新后重取块 ID，缓存里的占位标签仅用于定位。
-5. 存量白板批量巡检与双主题验收统一调用 `python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json`、`--token <WB_TOKEN>`、`--doc <页面>` 或 `--all-wiki`（0 视觉 Token：悬空连线判为 L0 `FAIL` 返回 `1`，估算对比度 `< 3.0` 与 SVG 内嵌深色无底框文本判为 L1 高优先级 `WARN`，默认退出码 `0`、`--strict` 严格验收返回 `1`），仅对新建复杂原生画板在 `wb_check.py` 全绿后最多看 1 张终态预览图，不将成批预览图塞入主会话或拉取飞书网页无障碍树。
+5. 存量白板批量巡检与双主题验收统一调用 `python3 scripts/wb_check.py --raw-file /tmp/wb_raw.json`、`--token <WB_TOKEN>`、`--doc <页面>` 或 `--all-wiki`（0 视觉 Token：悬空连线判为 L0 `FAIL` 返回 `1`，估算对比度 `< 3.0` 与 SVG 内嵌深色无底框文本判为 L1 高优先级 `WARN`，默认退出码 `0`、`--strict` 严格验收返回 `1`），由 `通读审阅` 直读画板原始节点结构或 Mermaid 源码核对结论一致性，免除导出预览图。

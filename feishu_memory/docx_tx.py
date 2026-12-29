@@ -152,16 +152,12 @@ def normalize_pre_blocks(xml_content):
             pre.text = None
             pre[:] = [code]
         if code.text:
-            first = code.text.replace("\r\n", "\n").replace("\r", "\n")
-            if first.startswith("\n"):
-                first = first[1:]
-            if not len(code) and first.endswith("\n"):
-                first = first[:-1]
+            first = code.text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n")
+            if not len(code):
+                first = first.rstrip("\n")
             code.text = first
         if len(code) and code[-1].tail:
-            last = code[-1].tail.replace("\r\n", "\n").replace("\r", "\n")
-            if last.endswith("\n"):
-                last = last[:-1]
+            last = code[-1].tail.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
             code[-1].tail = last
         _newlines_to_br(code)
         return ET.tostring(pre, encoding="unicode").replace("<code />", "<code></code>")
@@ -279,12 +275,12 @@ def _serialize_draft_block(block, wire_format=False):
     children = list(block)
     if block.tag == "pre" and not wire_format:
         if len(children) == 1 and children[0].tag == "code" and all(c.tag == "br" for c in children[0]):
-            raw_code = text_with_br(children[0])
+            raw_code = text_with_br(children[0]).strip("\n")
             if raw_code:
                 return f"{_open_tag(block)}<code>\n{xml_escape(raw_code, quote=False)}\n</code></pre>"
             return f"{_open_tag(block)}<code></code></pre>"
         if all(c.tag == "br" for c in children):
-            raw_code = text_with_br(block)
+            raw_code = text_with_br(block).strip("\n")
             if raw_code:
                 return f"{_open_tag(block)}<code>\n{xml_escape(raw_code, quote=False)}\n</code></pre>"
             return f"{_open_tag(block)}<code></code></pre>"
@@ -552,15 +548,3 @@ def apply_table_upserts(table, row_specs):
             tbody.append(new_tr)
         actions.append((target_key, "更新行" if replaced else "追加行"))
     return clone, actions
-
-
-def extract_table_row_baselines(table):
-    """Capture per-row-key cell (char_len, link_count) baselines from an existing <table>."""
-    baselines = {}
-    for tr in table.findall("./tbody/tr"):
-        tds = tr.findall("td")
-        if not tds:
-            continue
-        row_key = "".join(tds[0].itertext()).strip()
-        baselines[row_key] = [(len("".join(td.itertext()).strip()), sum(1 for _ in td.iter("a"))) for td in tds]
-    return baselines

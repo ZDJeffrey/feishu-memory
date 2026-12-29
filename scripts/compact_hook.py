@@ -233,7 +233,7 @@ def build_prompt(state):
             lines.append(f"   - [约 {dist} 步前] {docs_root / rel}")
     lines.append(
         "请结合压缩摘要中的当前任务（Next Steps），按需重新读取《核心协作准则 · 摘要.md》"
-        "及当前阶段仍需遵循的 1–3 篇飞书文档（已结束阶段的旧规范无需重读）；"
+        "及当前阶段仍需遵循的飞书文档（已结束阶段的旧规范无需重读）；"
         "若用户在长会话期间更新过飞书内容，可先运行 lark_mem.py sync。"
     )
     return "\n".join(lines)

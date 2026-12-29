@@ -226,23 +226,10 @@ def write_section(
                 sys.exit("中止：目标章节末尾块缺少 block ID，请按上述分段 ID 调用 docs +update。")
             range_args = ["--start-block-id", start_id, "--end-block-id", end_id]
 
-    old_table_baselines = {}
-    old_tbl_idx = 0
-    for block in target_blocks:
-        for table in block.iter("table"):
-            old_tbl_idx += 1
-            old_table_baselines[old_tbl_idx] = docx_tx.extract_table_row_baselines(table)
-
     old_logical_lines = sum(audit.block_logical_lines(b) for b in blocks)
     full_blocks_after = payload_body if replace_all else blocks[:idx] + payload_body + blocks[end:]
     new_logical_lines = sum(audit.block_logical_lines(b) for b in full_blocks_after)
-    lint_warnings = audit.lint_xml_payload(
-        wire_xml,
-        page_path=entry["path"],
-        full_blocks_after=full_blocks_after,
-        old_logical_lines=old_logical_lines,
-        old_table_baselines=old_table_baselines or None,
-    )
+    lint_warnings = audit.lint_xml_payload(wire_xml, page_path=entry["path"])
 
     if dry_run:
         print(
@@ -335,13 +322,12 @@ def upsert_table_rows(
         sys.exit("目标 <table> 缺少 block ID。")
 
     old_rows = len(table.findall(".//tr"))
-    old_baselines = {1: docx_tx.extract_table_row_baselines(table)}
     clone, actions = docx_tx.apply_table_upserts(table, row_specs)
     docx_tx.ensure_resources_conserved([table], [clone])
     new_rows = len(clone.findall(".//tr"))
 
     table_xml = ET.tostring(clone, encoding="unicode")
-    lint_warnings = audit.lint_xml_payload(table_xml, page_path=entry["path"], old_table_baselines=old_baselines)
+    lint_warnings = audit.lint_xml_payload(table_xml, page_path=entry["path"])
 
     if dry_run:
         summary = ", ".join(f"{act}:{k}" for k, act in actions)

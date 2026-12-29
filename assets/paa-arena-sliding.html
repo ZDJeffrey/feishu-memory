@@ -5,207 +5,175 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="use-iframe" content="true">
 <meta name="html-box-height-mode" content="auto">
-<meta name="description" content="对照 PAA 固定物理池在安装、推理、释放和切换模型时的保护边界，查看原权重尾部如何重新分配给激活张量。">
-<title>固定物理池上的多阶段逻辑前缀滑动</title>
+<meta name="description" content="PAA 固定物理池 [base, base + C) 在切换至轻量阶段时左移逻辑保护边界，高地址大激活直接跨过旧权重边界分配且零物理页解映射。">
+<title>PAA 固定物理池逻辑前缀边界滑动</title>
 <style>
 * { box-sizing:border-box }
 :root {
   color-scheme:light dark;
-  --bg:#fff; --ink:#172e43; --muted:#4e6275; --weight:#275bb0; --active:#007262; --fifo:#72429f; --pending:#a34b06;
-  --face:color-mix(in srgb, var(--ink) 6%, var(--bg));
-  --rule:color-mix(in srgb, var(--ink) 20%, var(--bg));
-  --edge:color-mix(in srgb, var(--ink) 45%, var(--bg));
+  --bg:#ffffff; --panel:#f5f7fa; --ink:#172e43; --sub:#4e6275;
+  --rule:#d5dfe8; --edge:#7b8fa2;
+  --accent:#2457a7; --on-accent:#ffffff; --accent-soft:#e6effc;
+  --used:#516579; --on-used:#ffffff; --free:#eef2f6;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg:#121e29; --ink:#e6eff9; --muted:#b1c4d6; --weight:#98bfff; --active:#74e0c7; --fifo:#d8b3ff; --pending:#ffba7a;
+    --bg:#121e29; --panel:#192836; --ink:#e6eff9; --sub:#b1c4d6;
+    --rule:#2b3e4f; --edge:#70889e;
+    --accent:#94beff; --on-accent:#0d1823; --accent-soft:#1c314a;
+    --used:#8fa6bc; --on-used:#0d1823; --free:#1b2b3a;
   }
 }
-body { background:var(--bg); color:var(--ink); margin:0; font:14px/1.55 system-ui,-apple-system,"PingFang SC",sans-serif; overflow-wrap:anywhere }
-main { margin:auto; max-width:1060px; padding:clamp(12px,2.6vw,24px) }
-h1 { font-size:clamp(18px,3vw,22px); line-height:1.4; margin:0 }
-p { margin:6px 0 0 }
-code,.scale,.phase b { font:600 13px/1.5 ui-monospace,monospace }
-code,.phase b { color:var(--weight) }
-.muted,footer { color:var(--muted); font-size:13px }
-figure { margin:12px 0; padding:10px 0; border-block:1px solid var(--rule) }
-svg { display:block; width:100%; font:600 13px system-ui,sans-serif; fill:var(--ink) }
-#transfer { height:86px }
-.phase svg { height:42px }
-path,rect { stroke-linejoin:round; vector-effect:non-scaling-stroke }
-figcaption { margin-top:5px }
-.flex { display:flex; align-items:center; flex-wrap:wrap; gap:6px 14px; justify-content:space-between }
-button { font:inherit; color:inherit; cursor:pointer; background:var(--bg); border:1px solid var(--rule); border-radius:7px; padding:6px 11px }
-button:disabled { color:var(--edge); cursor:default }
-button:enabled:hover { border-color:var(--weight) }
-:focus-visible { outline:2px solid var(--pending); outline-offset:2px }
-#rows { display:grid; grid-template-columns:minmax(0,1fr); gap:3px; margin:4px 0 9px }
-.scale,.phase { display:grid; grid-template-columns:142px minmax(0,1fr); gap:8px; align-items:center; padding:0 8px }
-.scale { color:var(--muted); font-size:12px; margin-top:8px }
-.scale span { display:flex; justify-content:space-between; grid-column:2; padding:0 4px }
-.phase { padding:5px 7px; border-color:transparent; text-align:left; font-size:13px }
-.phase b { margin-right:7px }
-.phase[aria-pressed=true] { background:color-mix(in srgb,var(--weight) 6%,var(--bg)); border-color:var(--weight); font-weight:650 }
-.phase[aria-pressed=true] b { text-decoration:underline; text-underline-offset:4px }
-.legend { justify-content:flex-start; font-size:12px; color:var(--muted) }
-.legend span::before { content:""; display:inline-block; width:12px; height:10px; background:var(--key); border-radius:2px; margin-right:5px }
-aside { margin:12px 0; border-left:3px solid var(--weight); background:var(--face); padding:9px 12px }
-aside p { margin-top:3px; font-size:13px }
-footer { padding-top:10px; border-top:1px solid var(--rule) }
-footer strong { color:var(--active) }
-@media (max-width:630px) {
-  .phase,.scale { grid-template-columns:minmax(0,1fr); gap:0 }
-  .scale span { grid-column:1 }
-  .phase { padding-block:3px }
-  .flex { gap:5px 10px }
+body { margin:0; background:var(--bg); color:var(--ink); font:13.5px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+main { max-width:1040px; margin:0 auto; padding:clamp(10px,2vw,16px) }
+.metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-bottom:10px }
+.card { min-width:0; padding:7px 10px; background:var(--panel); border:1px solid var(--rule); border-radius:7px }
+.card span { display:block; font-size:11.5px; color:var(--sub) }
+.card strong { display:block; margin-top:2px; font-size:13px; line-height:1.3 }
+.card.hi strong { color:var(--accent) }
+.scale,.phase { display:grid; grid-template-columns:136px minmax(0,1fr); gap:8px; align-items:center }
+.scale { padding:0 8px; margin-bottom:3px; font:600 11.5px/1.3 ui-monospace,monospace; color:var(--sub) }
+.scale div { display:flex; justify-content:space-between; grid-column:2; padding:0 4px }
+#rows { display:grid; grid-template-columns:minmax(0,1fr); gap:4px }
+.phase { width:100%; padding:5px 8px; background:var(--bg); color:var(--ink); border:1px solid transparent; border-radius:7px; text-align:left; font:inherit; cursor:pointer }
+.phase:hover { border-color:var(--rule) }
+.phase[aria-pressed="true"] { background:var(--panel); border-color:var(--accent) }
+.tag { display:flex; align-items:baseline; gap:6px; min-width:0; font-size:12.5px }
+.tag b { font:700 12px/1 ui-monospace,monospace; color:var(--accent); flex:none }
+.phase[aria-pressed="true"] .tag span { font-weight:650 }
+.phase svg { display:block; width:100%; height:36px; font:600 12px system-ui,sans-serif }
+path,rect { vector-effect:non-scaling-stroke; stroke-linejoin:round }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.legend { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:9px; padding-top:8px; border-top:1px solid var(--rule); font-size:12px; color:var(--sub) }
+.key { display:inline-flex; align-items:center; gap:5px }
+.sw { width:12px; height:10px; border-radius:2px; display:inline-block; flex:none; border:1px solid var(--edge) }
+.sw.w { background:var(--accent); border-color:var(--accent) }
+.sw.t { background:repeating-linear-gradient(-55deg,var(--accent-soft) 0 4px,var(--accent) 4px 5.5px); border-color:var(--accent) }
+.sw.u { background:var(--used); border-color:var(--used) }
+.sw.f { background:var(--free) }
+@media (max-width:600px) {
+  .metrics { grid-template-columns:minmax(0,1fr); gap:6px }
+  .scale,.phase { grid-template-columns:minmax(0,1fr); gap:2px }
+  .scale div { grid-column:1 }
 }
 </style>
 </head>
 <body>
 <main>
-<h1>固定物理池上的多阶段逻辑前缀滑动</h1>
-<p>启动时按设备总显存 V 和 VMM 粒度 G 一次映射连续池 <code>C = ⌊rV / G⌋ × G</code>，运行期不扩容、不解映射。</p>
-<p class="muted">默认 r = 0.95，池外约 5% 留给 CUDA Context、算子库工作区和 NCCL 缓冲。</p>
-<figure>
-<svg id="transfer" role="img" aria-label="跨进程共享的 CPU 锁页 HostImage 经分块 DMA 载入 GPU 权重前缀，两端按同一 WeightLayout 对齐。"></svg>
-<figcaption class="muted">跨进程共享的锁页 HostImage 与 GPU 低地址前缀采用相同的 256 B 对齐字节布局（WeightLayout）。按 256 MiB（load_chunk_mb）分块，经 H2D 与 AllGather 流式载入。</figcaption>
-</figure>
-<div class="flex">
-  <strong>同一地址区间 · 布局示意</strong>
-  <div><button id="prev">上一步</button> <button id="next">下一步</button></div>
-</div>
-<div class="scale"><span>base <i>→</i> base + C</span></div>
-<div id="rows" role="group" aria-label="选择时刻查看边界与所有权"></div>
-<div class="flex legend">
-  <span style="--key:var(--weight)">只读权重</span><span style="--key:var(--active)">活跃激活</span>
-  <span style="--key:var(--fifo)">原流 FIFO 队列</span><span style="--key:var(--pending)">跨流待回收 pending</span>
-  <span style="--key:var(--rule)">全局空闲</span>
-</div>
-<aside role="status" aria-atomic="true"><strong id="boundary"></strong><p id="owner"></p></aside>
-<noscript>模型 A 的权重在请求结束后保持热态。换到更小的 B 时，保护边界左移，原 A 尾部立即回到全局空闲。</noscript>
-<footer>相对按需页化 TMS，Wan DiT 跨阶段暴露切换开销（cold − warm）下降 <strong>19.1%–70.0%</strong>（SP8 净省 136–155 ms），Encoder 下降 <strong>60.0%–63.5%</strong>。<br>《Persistent Arena Allocator 机制设计》 · c73bf16</footer>
+  <section class="metrics" aria-live="polite">
+    <div class="card hi"><span>当前阶段只读保护前缀</span><strong id="m-prefix"></strong></div>
+    <div class="card"><span>连续可用高地址激活区</span><strong id="m-avail"></strong></div>
+    <div class="card"><span>VMM 物理页解映射次数</span><strong id="m-vmm"></strong></div>
+  </section>
+  <div class="scale"><div><span>base</span><span>→ 同一固定物理池 →</span><span>base + C</span></div></div>
+  <div id="rows" role="group" aria-label="点选阶段对比同一物理地址池的保护边界"></div>
+  <div class="legend" aria-label="图例">
+    <span class="key"><i class="sw w"></i>受保护只读权重前缀</span>
+    <span class="key"><i class="sw t"></i>左移边界后释放的原权重尾部</span>
+    <span class="key"><i class="sw u"></i>自最高地址切分的激活占用</span>
+    <span class="key"><i class="sw f"></i>连续空闲区</span>
+  </div>
+  <noscript>切换至更小阶段 B 时，保护边界从 base + W_A 左移至 base + W_B，自最高地址端切分的 B 大激活直接跨过旧 W_A 边界使用原权重尾部，全程 0 次物理页解映射。</noscript>
 </main>
+<script id="paa-stages" type="application/json">
+{"stages":[
+  {"id":"T1","name":"安装空池","edge":0,"prefix":"无（边界位于 base）","avail":"[base, base + C) 全池连续可用","vmm":"0 次（启动期一次性连续映射）","parts":[[1.0,"free","全局空闲","空闲"]]},
+  {"id":"T2","name":"重阶段 A 推理","edge":0.48,"prefix":"[base, base + W_A) 锁定 A 权重","avail":"[base + W_A, base + C) 自高地址切分激活","vmm":"0 次（借用视图零拷贝）","parts":[[0.48,"weight","A 权重前缀","A 权重"],[0.66,"free","空闲","空"],[1.0,"used","A 激活（高地址切分）","A 激活"]]},
+  {"id":"T3","name":"请求结束保热","edge":0.48,"prefix":"[base, base + W_A) 保持热态有效","avail":"[base + W_A, base + C) 激活逻辑块已回收","vmm":"0 次（物理页原地保留）","parts":[[0.48,"weight","A 权重（热态常驻）","A 热态"],[1.0,"free","空闲（激活已回收）","空闲"]]},
+  {"id":"T4","name":"切至轻阶段 B","edge":0.22,"oldEdge":0.48,"prefix":"[base, base + W_B) 收缩至 B 权重","avail":"[base + W_B, base + C) 并入原 A 尾部","vmm":"0 次（B 大激活跨旧 W_A 边界分配）","parts":[[0.22,"weight","B 权重","B 权重"],[0.36,"tail","原 A 尾余量","A 尾"],[1.0,"used","B 大激活（跨过旧 W_A 虚线边界）","B 大激活"]]}
+]}
+</script>
 <script>
 (() => {
-  const transfer = document.getElementById('transfer');
-  const rows = document.getElementById('rows');
-  const prev = document.getElementById('prev'), next = document.getElementById('next');
-  const boundary = document.getElementById('boundary'), owner = document.getElementById('owner');
-  const A = .44, B = .22;
-  const stages = [
-    {name:'安装后初始状态', edge:0, parts:[[1,'free','全局空闲']],
-     title:'T1 · [base, base + C) 全局可用',
-     rule:'物理 backing 已就位。此时没有权重占用前缀，整个池由全局分配器管理。'},
-    {name:'模型 A 推理中', edge:A,
-     parts:[[A,'weight','A 权重'],[.56,'active','激活'],[.65,'fifo','FIFO'],[.75,'active','激活'],[.89,'pending','pending'],[1,'free','空闲']],
-     title:'T2 · [base, base + W_A) 只读保护',
-     rule:'高地址由普通张量动态交错使用，各类块没有固定分区。原流可直接复用 FIFO 缓存，零 Event 开销。跨流 pending 块要等 recordStream 记录的事件完成。borrowed_storage() 借用视图析构时不归还权重空间。'},
-    {name:'请求结束 release()', edge:A, parts:[[A,'weight','A 权重 · 热态'],[1,'free','全局空闲']],
-     title:'T3 · 保护边界仍在 base + W_A',
-     rule:'release() 先同步设备，再清理逻辑空闲缓存。A 权重前缀保持 region.valid 热态，EventPool 持久保留，底层物理 backing 继续驻留。'},
-    {name:'切换至更小的 B', edge:B, parts:[[B,'weight','B 权重'],[A,'tail','原 A 尾部'],[1,'free','全局空闲']],
-     title:'T4 · prepare(B) 将保护边界移至 base + W_B',
-     rule:'斜纹区 [base + W_B, base + W_A) 立即并入右侧全局空闲区，B 的大激活张量可以跨过旧边界分配，无需静态预留 max(W) + max(A)。'}
-  ];
+  const cfg = JSON.parse(document.getElementById("paa-stages").textContent);
+  const rows = document.getElementById("rows");
+  const mPrefix = document.getElementById("m-prefix");
+  const mAvail = document.getElementById("m-avail");
+  const mVmm = document.getElementById("m-vmm");
+  const NS = "http://www.w3.org/2000/svg";
 
-  function draw(parent, tag, attrs, text) {
-    const node = document.createElementNS(transfer.namespaceURI, tag);
-    for (const [key,value] of Object.entries(attrs)) node.setAttribute(key, value);
-    if (text !== undefined) node.textContent = text;
-    parent.append(node);
-    return node;
-  }
-  function line(parent, d, stroke, fill='none') {
-    draw(parent, 'path', {d,stroke,fill});
-  }
-  function label(parent, x, y, text, fill='var(--ink)') {
-    draw(parent, 'text', {x,y,fill,'text-anchor':'middle'}, text);
-  }
-  function layout(width) {
-    const compact = width < 460;
-    const gap = compact ? 94 : 164;
-    const w = Math.min(240,(width-gap)/2);
-    const mid = width/2;
-    transfer.replaceChildren();
-    transfer.setAttribute('viewBox', '0 0 '+width+' 86');
-    for (const side of [-1,1]) {
-      const cx = mid + side*(gap+w)/2;
-      label(transfer,cx,15,side < 0 ? (compact ? 'HostImage' : 'CPU · HostImage') : 'GPU · 权重');
-      const length = w-20;
-      const plate = draw(transfer,'g',{transform:'matrix(1 .065 -.4 .8 '+(cx-w/2+18)+' 24)'});
-      line(plate,'M0 42h'+length+'l2 4H2Z M'+length+' 0l2 4v42l-2 -4Z','var(--edge)','var(--face)');
-      draw(plate,'rect',{width:length,height:42,rx:2,fill:'var(--bg)',stroke:'var(--edge)'});
-      const pitch = (length-10)/3;
-      for (let i=0; i<3; i++) {
-        const x = 5+i*pitch;
-        draw(plate,'rect',{x,y:6,width:pitch-4,height:23,fill:'color-mix(in srgb,var(--weight) 20%,var(--bg))',stroke:'var(--weight)'});
-        line(plate,'M'+x+' 34h'+(pitch-4),'var(--weight)');
-        line(plate,'M'+(x+pitch-2)+' 5v33','var(--rule)');
-      }
-    }
-    const dx = gap/2-12;
-    label(transfer,mid,33,'256 MiB','var(--active)');
-    line(transfer,'M'+(mid-dx)+' 46h'+(2*dx)+'m-7 -5l7 5 -7 5','var(--active)');
-    label(transfer,mid,68,compact ? 'DMA' : 'DMA · H2D');
-  }
-  const buttons = stages.map((stage,i) => {
-    const button = document.createElement('button');
-    button.className = 'phase';
-    const name = document.createElement('span');
-    const id = document.createElement('b');
-    id.textContent = 'T'+(i+1);
-    name.append(id,stage.name);
-    button.append(name);
-    draw(button,'svg',{role:'img','aria-label':stage.parts.map(p=>p[2]).join('、')});
-    button.onclick = () => select(i);
-    rows.append(button);
-    return button;
+  const el = (parent, tag, attrs, text) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = text;
+    parent.append(n);
+    return n;
+  };
+  const textWidth = s => Array.from(s).reduce((n, c) => n + (/[ -~]/.test(c) ? 7.2 : 12.2), 0);
+
+  const buttons = cfg.stages.map((st, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "phase";
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    const b = document.createElement("b");
+    b.textContent = st.id;
+    const nm = document.createElement("span");
+    nm.textContent = st.name;
+    tag.append(b, nm);
+    btn.append(tag);
+    el(btn, "svg", { role: "img", "aria-label": st.id + " " + st.name + "：" + st.prefix });
+    btn.onclick = () => select(idx);
+    rows.append(btn);
+    return btn;
   });
-  function memory(svg, stage) {
-    const width = svg.clientWidth;
-    const x = fraction => 4+(width-8)*fraction;
+
+  function drawBar(svg, st) {
+    const w = Math.max(220, Math.floor(svg.clientWidth || rows.clientWidth || 300));
+    const pad = 5;
+    const xOf = f => pad + (w - pad * 2) * f;
     svg.replaceChildren();
-    svg.setAttribute('viewBox', '0 0 '+width+' 42');
-    draw(svg,'rect',{x:4,y:9,width:width-8,height:29,rx:2,fill:'var(--face)',stroke:'var(--edge)'});
-    let start = x(0);
-    for (const [end,kind,name] of stage.parts) {
-      const size = x(end)-start;
-      const free = kind==='free' || kind==='tail';
-      draw(svg,'rect',{x:start,y:9,width:size,height:26,fill:free?'var(--rule)':'var(--'+kind+')'});
-      if (kind==='tail') {
-        for (let px=start; px+13<x(end); px+=7) line(svg,'M'+px+' 35l13 -26','var(--edge)');
-        draw(svg,'path',{d:'M'+x(end)+' 5v33',stroke:'var(--ink)','stroke-dasharray':'3 2'});
+    svg.setAttribute("viewBox", `0 0 ${w} 36`);
+    el(svg, "rect", { x: pad, y: 7, width: w - pad * 2, height: 24, rx: 3, fill: "var(--free)", stroke: "var(--edge)" });
+    let start = xOf(0);
+    for (const [end, kind, full, short] of st.parts) {
+      const endX = xOf(end);
+      const segW = Math.max(1, endX - start);
+      const fill = kind === "weight" ? "var(--accent)" : kind === "used" ? "var(--used)" : kind === "tail" ? "var(--accent-soft)" : "var(--free)";
+      const fg = kind === "weight" ? "var(--on-accent)" : kind === "used" ? "var(--on-used)" : "var(--ink)";
+      el(svg, "rect", { x: start.toFixed(1), y: 7, width: segW.toFixed(1), height: 24, fill });
+      if (kind === "tail") {
+        for (let px = start + 2; px + 11 < endX; px += 8) {
+          el(svg, "path", { d: `M${px.toFixed(1)} 30l10 -22`, stroke: "var(--accent)", "stroke-width": 1.4 });
+        }
       }
-      const short = {fifo:'队',active:'活',pending:'待',tail:'A 尾',weight:name[0],free:'空'};
-      const text = size >= 14*name.length+5 ? name : short[kind];
-      if (kind==='tail') {
-        const half = text.length*6+3;
-        draw(svg,'rect',{x:start+size/2-half,y:12,width:2*half,height:20,rx:2,fill:'var(--face)'});
+      if (end < 1) {
+        el(svg, "path", { d: `M${endX.toFixed(1)} 7v24`, stroke: "var(--rule)" });
       }
-      label(svg,start+size/2,27,text,free?'var(--ink)':'var(--bg)');
-      start = x(end);
+      const chosen = segW >= textWidth(full) + 12 ? full : segW >= textWidth(short) + 10 ? short : "";
+      if (chosen) {
+        const cx = start + segW / 2;
+        if (kind === "tail") {
+          const pw = Math.min(segW - 4, textWidth(chosen) + 8);
+          el(svg, "rect", { x: (cx - pw / 2).toFixed(1), y: 10, width: pw.toFixed(1), height: 18, rx: 2, fill: "var(--panel)" });
+        }
+        el(svg, "text", { x: cx.toFixed(1), y: 23, fill: fg, "text-anchor": "middle" }, chosen);
+      }
+      start = endX;
     }
-    const edge = x(stage.edge);
-    line(svg,'M'+(edge-3)+' 1h6l-3 6Z','var(--ink)','var(--ink)');
-    line(svg,'M'+edge+' 7v32','var(--ink)');
+    if (st.oldEdge) {
+      const ox = xOf(st.oldEdge);
+      el(svg, "path", { d: `M${ox.toFixed(1)} 4v29`, stroke: "var(--on-used)", "stroke-width": 1.6, "stroke-dasharray": "3 2" });
+    }
+    const ex = xOf(st.edge);
+    el(svg, "path", { d: `M${(ex - 4).toFixed(1)} 1h8l-4 5Z`, fill: "var(--ink)" });
+    el(svg, "path", { d: `M${ex.toFixed(1)} 6v27`, stroke: "var(--ink)", "stroke-width": 1.8 });
   }
-  let index;
+
   function select(i) {
-    index = i;
-    buttons.forEach((button,j) => button.setAttribute('aria-pressed',j===index));
-    boundary.textContent = stages[i].title;
-    owner.textContent = stages[i].rule;
-    prev.disabled = i===0;
-    next.disabled = i===stages.length-1;
+    const st = cfg.stages[i];
+    buttons.forEach((b, j) => b.setAttribute("aria-pressed", String(j === i)));
+    mPrefix.textContent = st.prefix;
+    mAvail.textContent = st.avail;
+    mVmm.textContent = st.vmm;
   }
-  prev.onclick = () => select(index-1);
-  next.onclick = () => select(index+1);
-  select(0);
+
   function render() {
-    if (!transfer.clientWidth) return;
-    layout(transfer.clientWidth);
-    buttons.forEach((button,i) => memory(button.querySelector('svg'),stages[i]));
+    buttons.forEach((b, i) => drawBar(b.querySelector("svg"), cfg.stages[i]));
   }
+
+  select(3);
   render();
   new ResizeObserver(render).observe(rows);
 })();

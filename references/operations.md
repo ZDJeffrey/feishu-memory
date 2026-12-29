@@ -19,15 +19,15 @@
 | `lark_mem.py pull --scope 目录` | 懒加载指定目录/子树下未缓存或有变更的页面（6 线程并发）；`pull --summary` 拉取全库变更页并输出简报 |
 | `lark_mem.py locate 页面 文字` | 精确匹配优先、子串回退定位标题对应章节可用于 `block_replace` 的 block 范围，标出无 ID 列表与原生画板 |
 | `lark_mem.py dump-section --doc 页面 (--heading 标题 \| --all) --out /tmp/sec.xml [--keep-ids] [--wire-format]` | 精确匹配优先 + 唯一子串定位标题（未命中时列出全部 `h1..h3`）；导出逐行富 DocxXML，首行注入 `<!-- feishu-memory:v1 obj=... rev=... scope=... heading=... -->` 强绑定元数据头，展开多行 `<pre>` 并逆映射飞书 `rgba`/`rgb` 为命名色（`--wire-format` 保留单行 `<br />`） |
-| `lark_mem.py write-section --doc 页面 (--heading 标题 \| --all) --xml-file /tmp/sec.xml [--dry-run]` | 精确匹配优先 + 唯一子串定位标题；强校验草稿头 `obj/scope/heading` 与基准 `revision_id`，校验非空正文且 `--all` 必须以 `<title>` 开头；自动剥离头注释、归一化 `<pre>`、抽离 Mermaid 并为未设色 `subgraph` 补齐双主题中明度样式；按 `Counter` 守恒校验 `<img>`/`<source>` 并拦截原生嵌入；执行 L0/L1 分级门禁与旧表胖单元格单调不恶化对比；`--dry-run` 不写远端 |
-| `lark_mem.py upsert-table-row --doc 页面 [--heading 标题] [--table-index N] --key 首列键 --cells-json '[...]' [--dry-run]` | 按首列纯文本更新或追加表格行，保留原表 `<colgroup>` 与样式属性；校验列宽一致与同批唯一行键，保护原生嵌入与既有媒体，对比旧行胖单元格非恶化，支持 `--dry-run` |
+| `lark_mem.py write-section --doc 页面 (--heading 标题 \| --all) --xml-file /tmp/sec.xml [--dry-run]` | 精确匹配优先 + 唯一子串定位标题；强校验草稿头 `obj/scope/heading` 与基准 `revision_id`，校验非空正文且 `--all` 必须以 `<title>` 开头；自动剥离头注释、归一化 `<pre>`、抽离 Mermaid 并为未设色 `subgraph` 补齐双主题中明度样式；按 `Counter` 守恒校验 `<img>`/`<source>` 并拦截原生嵌入；执行 L0/L1 确定性门禁校验；`--dry-run` 不写远端 |
+| `lark_mem.py upsert-table-row --doc 页面 [--heading 标题] [--table-index N] --key 首列键 --cells-json '[...]' [--dry-run]` | 按首列纯文本更新或追加表格行，保留原表 `<colgroup>` 与样式属性；校验列宽一致与同批唯一行键，保护原生嵌入与既有媒体，校验未渲染公式与非字面量 `<code>`，支持 `--dry-run` |
 | `lark_mem.py batch --spec-file /tmp/ops.json [--dry-run]` | 单进程顺序执行多项 `dump-section`、`write-section`、`upsert-table-row`、`pull`、`raw`、`lint`：前置全量静态校验（退出码 `2`），自动合并同一 `(doc, heading, table_index)` 连续多条 `upsert-table-row`（含 `--dry-run`），串联真实 `revision_id`，`--dry-run` 零远端写且零写盘，中途失败刷盘已提交脏页并输出 `[committed/failed/skipped]` 诊断 |
 | `lark_mem.py raw [--out /tmp/res.json] [--cwd /tmp] [--no-user] -- <lark-cli 参数...>` | 透传公开 `lark-cli` 并自动补齐 `--profile`、`--as user` 与限流退避；内置物理删除（`drive/wiki/docs` delete/remove、`--delete-remote` 与 `api DELETE`）与权限变更（`permission/share/member` 写操作及非 `GET` 权限/成员 API）极小黑名单拦截，命中时需取得用户确认后直调 `lark-cli`；传 `--out` 原子落盘完整响应并仅打印单行摘要 |
-| `lark_mem.py lint [--xml-file /tmp/sec.xml \| --doc 页面 \| --scope 目录 \| --all] [--strict]` | 离线检查本地 DocxXML 草稿或已缓存 Markdown 页面；显式 `--doc` 未缓存时给出 `pull` 恢复命令并返回 `1`；本地缓存 Markdown 的篇幅与单元格启发式规则统一归为 L1 `[lint-warn]`（默认退出码 `0`，`--strict` 退出码 `1`）；L0 硬错误始终返回 `1` |
+| `lark_mem.py lint [--xml-file /tmp/sec.xml \| --doc 页面 \| --scope 目录 \| --all] [--strict]` | 离线检查本地 DocxXML 草稿或已缓存 Markdown 页面的确定性格式门禁；显式 `--doc` 未缓存时给出 `pull` 恢复命令并返回 `1`；本地缓存 Markdown 的公式残留、折叠代码块与非字面量行内代码归为 L1 `[lint-warn]`（默认退出码 `0`，`--strict` 退出码 `1`）；L0 硬错误始终返回 `1` |
 | `lark_mem.py archive-session [--transcript 路径] [--session-id ID] [--platform 平台] [--project 项目]` | 确定性提取跨平台会话并脱敏凭据，幂等上传/覆盖至私有云盘 `Agent Sessions` |
 | `lark_mem.py list-sessions [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]` | 按日期区间列出私有云盘 `Agent Sessions` 中的已归档会话清单 |
 
-`write-section` 与 `upsert-table-row` 默认校验本地缓存基准 `revision_id`（偏离时中止），支持 `--revision-id REV` 显式指定或 `--force-latest` 跳过缓存校验。写前门禁分两级：**L0 硬拦截**阻断确定性损坏（XML 语法错误、`revision_id` 冲突、草稿头绑定不匹配、非空/整篇 `<title>` 缺失、误毁原生嵌入资源、丢失既有 `<img>`/`<source>` 媒体、超 750 逻辑行恶化、超限胖单元格较旧表恶化）；**L1 软告警**以 `[lint-warn]` 提示免责套话、连续 4 段以上超 110 字无 `<b>` 文本墙、标题后短句与 `>420` 逻辑行，默认放行（`lint --strict` 视为失败）。
+`write-section` 与 `upsert-table-row` 默认校验本地缓存基准 `revision_id`（偏离时中止），支持 `--revision-id REV` 显式指定或 `--force-latest` 跳过缓存校验。写前门禁分两级：**L0 硬拦截**阻断确定性损坏（XML 语法错误、`revision_id` 冲突、草稿头绑定不匹配、非空/整篇 `<title>` 缺失、误毁原生嵌入资源、丢失既有 `<img>`/`<source>` 媒体、未渲染裸 `$...$` 或含非 ASCII 标点的 `<latex>`）；**L1 软告警**以 `[lint-warn]` 提示丢失换行的单行折叠代码块与非字面量行内 `<code>` 误用（含标签叠加），默认放行（`lint --strict` 视为失败）。篇幅拆分、表格维度纯净度与免责语境不设脚本数字硬阈值，交由主笔与双审 Agent 语义判断。
 
 `batch` 接受 JSON 数组或 `{"ops": [...]}`，完整字段运行 `lark_mem.py schema batch` 查看：
 
@@ -98,7 +98,7 @@
 1. 不画背景矩形；节点用中饱和色（蓝 `#5178C6`、绿 `#509863`、紫 `#8569CB`、红 `#D25D5A`）作边框和半透明填充（`opacity` 0.12–0.20）；不设置 `textColor`。
 2. `npx -y @larksuite/whiteboard-cli@^0.2.13 -i diagram.json -o diagram.png --check` 校验溢出与重叠。
 3. `--to openapi --format json` 转换后，将所有含 `text_color_type` 的对象改为 `text_color_type: 0`、`theme_text_color_code: -1`。
-4. `lark_mem.py raw --cwd /tmp -- whiteboard +update --whiteboard-token TOKEN --input_format raw --source @./diagram.openapi.json --overwrite --idempotent-token ID` 写入，先运行 `python3 scripts/wb_check.py --token TOKEN` 完成零视觉 Token 校验；新建复杂原生画板在 `wb_check.py` 通过后最多看 1 张终态 `whiteboard +export --output-type preview` + `sips -Z 760` 预览图确认视觉语义，后续非布局微调复检通过不再重复截图。
+4. `lark_mem.py raw --cwd /tmp -- whiteboard +update --whiteboard-token TOKEN --input_format raw --source @./diagram.openapi.json --overwrite --idempotent-token ID` 写入，并运行 `python3 scripts/wb_check.py --token TOKEN --strict` 完成零视觉 Token 拓扑与双主题对比度断言；语义与过载核验由 `通读审阅` 直读原始节点结构或源码完成，免除导出预览截图。
 
 ### 3. 零视觉 Token 画板批量巡检（`scripts/wb_check.py`）
 
